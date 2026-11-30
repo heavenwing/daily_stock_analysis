@@ -1419,6 +1419,8 @@ The parent directory of `DATABASE_PATH` still stores local state such as admin c
 
 Switching does not copy or delete existing data. To revert, unset `DATABASE_URL` and restart to use the original SQLite file; records written to PostgreSQL remain there. Start with one app instance when rolling out the database change.
 
+**Upgrading from `local-publish` to `publish/local2`:** Both branches use the same PostgreSQL schema; no data migration is needed. Take a restorable backup first (for example, Azure PostgreSQL backups or `pg_dump -Fc`), keep the existing `DATABASE_URL` and target schema (including `search_path`), and deploy the app without recreating the database. Start one instance and verify that history and portfolio data can be read and written before restoring normal traffic. To roll back, redeploy the previous app against the same PostgreSQL connection. Do not unset `DATABASE_URL` for this rollback, because that would switch the app to SQLite.
+
 For integration tests, run the `postgres:16-alpine` Docker image locally with a dedicated test database, set `TEST_POSTGRESQL_URL` for a user with `CREATE SCHEMA` permission, and run `python -m pytest tests/test_postgresql.py`. Tests use randomly named schemas and drop them afterward. Without the test URL, these cases are skipped.
 
 ### SQLite Write Stability
