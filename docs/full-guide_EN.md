@@ -1799,6 +1799,8 @@ A: Check if Actions is enabled, and if cron expression is correct (note it's UTC
 
 ## Portfolio Web Notes
 
+- The **Name and code** column shows the stock name above the original position code. If the stock index has no matching name, only the code is shown.
+
 ### Numeric validation for portfolio events and CSV imports
 
 - Trade quantity, price, fees, taxes, cash amounts, dividends per share, and split ratios must be finite. Manual event APIs return `422` for non-finite inputs such as `NaN`, `Infinity`, and overflowing values such as `1e309`.

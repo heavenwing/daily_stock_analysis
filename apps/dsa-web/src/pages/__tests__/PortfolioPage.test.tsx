@@ -85,6 +85,10 @@ vi.mock('../../api/portfolio', () => ({
   },
 }));
 
+vi.mock('../../hooks/useStockIndex', () => ({
+  useStockIndex: () => ({ index: [] }),
+}));
+
 vi.mock('recharts', () => ({
   ResponsiveContainer: ({ children }: { children: React.ReactNode }) => <div>{children}</div>,
   PieChart: ({ children }: { children: React.ReactNode }) => <div>{children}</div>,

@@ -10,6 +10,7 @@ const position = (symbol: string, market: string, currency: string, value: numbe
 for (const state of ['complete', 'missing-price', 'snapshot-error', 'invalid-top', 'invalid-sector', 'rounded-tail', 'empty'] as const) {
   test(`portfolio risk dashboard: ${state}`, async ({ page }, testInfo) => {
     const positions = [position('600519', 'cn', 'CNY', 6000), position('AAPL', 'us', 'USD', 4000)];
+    if (state === 'complete') positions[0].symbol = 'SH600519';
     if (state === 'rounded-tail') {
       Object.assign(positions[0], { lastPrice: 1000000, marketValueBase: 10000000 });
       Object.assign(positions[1], { lastPrice: 0.1, marketValueBase: 1 });
@@ -17,6 +18,7 @@ for (const state of ['complete', 'missing-price', 'snapshot-error', 'invalid-top
     if (state === 'empty') positions.length = 0;
     if (state === 'missing-price') {
       Object.assign(positions[1], { lastPrice: 0, marketValueBase: 0, priceSource: 'missing', priceAvailable: false });
+      await page.route('**/stocks.index.json?*', (route) => route.fulfill({ json: [] }));
     }
     const snapshot = {
       asOf: '2026-10-01', costMethod: 'fifo', currency: 'CNY', accountCount: 1,
@@ -101,6 +103,10 @@ for (const state of ['complete', 'missing-price', 'snapshot-error', 'invalid-top
       await expect(dashboard.getByText('Top1: 600519')).toBeVisible();
       await expect(dashboard.getByText('60.00%')).toHaveCount(3);
     }
+    const holdings = page.getByRole('table').filter({ has: page.getByRole('columnheader', { name: '名称及代码' }) });
+    if (state === 'missing-price') {
+      await expect(holdings.getByRole('cell', { name: 'AAPL', exact: true })).toBeVisible();
+    }
     if (state === 'invalid-top') {
       await expect(dashboard.getByText('Top1: AAPL')).toHaveCount(0);
       await expect(page.getByText('暂无集中度数据', { exact: true })).toBeVisible();
@@ -131,6 +137,18 @@ for (const state of ['complete', 'missing-price', 'snapshot-error', 'invalid-top
       const screenshot = testInfo.outputPath(`portfolio-${state}-${viewport.width}.png`);
       await dashboard.screenshot({ path: screenshot, animations: 'disabled' });
       await testInfo.attach(`${state}-${viewport.width}`, { path: screenshot, contentType: 'image/png' });
+      if (state === 'complete') {
+        const cell = holdings.getByRole('cell', { name: '贵州茅台 SH600519' });
+        const name = cell.getByText('贵州茅台', { exact: true });
+        const code = cell.getByText('SH600519', { exact: true });
+        await expect(name).toBeVisible();
+        await expect(code).toBeVisible();
+        const [nameBox, codeBox] = await Promise.all([name.boundingBox(), code.boundingBox()]);
+        expect(codeBox?.y ?? 0).toBeGreaterThanOrEqual(nameBox ? nameBox.y + nameBox.height : Infinity);
+        const holdingsScreenshot = testInfo.outputPath(`portfolio-holdings-${viewport.width}.png`);
+        await holdings.locator('xpath=..').screenshot({ path: holdingsScreenshot, animations: 'disabled' });
+        await testInfo.attach(`holdings-${viewport.width}`, { path: holdingsScreenshot, contentType: 'image/png' });
+      }
       if (state === 'snapshot-error' || state === 'rounded-tail') {
         const fullPage = testInfo.outputPath(`portfolio-full-${state}-${viewport.width}.png`);
         await page.evaluate(() => window.scrollTo(0, 0));

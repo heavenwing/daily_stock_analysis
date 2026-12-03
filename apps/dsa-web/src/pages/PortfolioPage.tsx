@@ -9,8 +9,9 @@ import { getParsedApiError } from '../api/error';
 import { ApiErrorAlert, Card, Badge, ConfirmDialog, EmptyState, InlineAlert, StatusDot } from '../components/common';
 import { PortfolioSignalSummary } from '../components/decision-signals/DecisionSignalDisplay';
 import { useUiLanguage } from '../contexts/UiLanguageContext';
+import { useStockIndex } from '../hooks/useStockIndex';
 import { formatUiText } from '../i18n/uiText';
-import { PORTFOLIO_TEXT } from '../locales/featureText';
+import { PORTFOLIO_POSITION_NAME_COLUMN, PORTFOLIO_TEXT } from '../locales/featureText';
 import type { FxRefreshFeedback } from '../utils/portfolioFormat';
 import {
   buildFxRefreshFeedback,
@@ -50,7 +51,7 @@ import type {
   PortfolioSnapshotResponse,
   PortfolioTradeListItem,
 } from '../types/portfolio';
-import { areStockCodesEquivalent, normalizeStockCode } from '../utils/stockCode';
+import { areStockCodesEquivalent, normalizeStockCode, toAssetAwareCodeKey } from '../utils/stockCode';
 import { parseDecisionSignalDate } from '../utils/decisionSignalTime';
 import { buildDecisionActionLabelMap, getDecisionActionLabel } from '../utils/decisionAction';
 
@@ -617,6 +618,16 @@ function toPositionSignalLookupKey(stockCode: string, market?: DecisionSignalMar
   return `${market || ''}:${normalizeStockCode(stockCode).toUpperCase()}`;
 }
 
+function toPositionNameKey(symbol: string, market: string): string {
+  const code = symbol.trim().toUpperCase();
+  if (market === 'cn') {
+    // Keep an explicit exchange so SH000001 cannot pick up the name of 000001.SZ.
+    const qualified = code.replace(/^(SH|SZ|BJ)(\d{6})$/, '$2.$1').replace(/\.SS$/, '.SH');
+    return `cn:${qualified}`;
+  }
+  return `${market}:${toAssetAwareCodeKey(code, 'stock')}`;
+}
+
 async function mapWithConcurrency<T, R>(
   items: T[],
   concurrency: number,
@@ -1139,6 +1150,19 @@ const PortfolioPage: React.FC = () => {
     rows.sort((a, b) => Number(b.marketValueBase || 0) - Number(a.marketValueBase || 0));
     return rows;
   }, [snapshot]);
+  const { index: stockIndex } = useStockIndex(positionRows.length > 0);
+  const positionNames = useMemo(() => {
+    const names = new Map<string, string>();
+    for (const item of stockIndex) {
+      if (item.assetType === 'index') continue;
+      const name = (language === 'en' && item.nameEn?.trim()) || item.nameZh.trim();
+      if (!name || areStockCodesEquivalent(name, item.canonicalCode)) continue;
+      const market = item.market === 'BSE' ? 'cn' : item.market.toLowerCase();
+      names.set(toPositionNameKey(item.canonicalCode, market), name);
+      names.set(toPositionNameKey(item.displayCode, market), name);
+    }
+    return names;
+  }, [language, stockIndex]);
   // A missing snapshot is unknown, not a successfully loaded empty portfolio.
   const positionCount = snapshot === null ? '--' : positionRows.length;
   const exposureTotal = snapshot?.totalMarketValue;
@@ -2146,7 +2170,7 @@ const PortfolioPage: React.FC = () => {
                 <thead className="text-xs text-secondary border-b border-white/10">
                   <tr>
                     <th className="text-left py-2 pr-2">{text.account}</th>
-                    <th className="text-left py-2 pr-2">{text.code}</th>
+                    <th className="text-left py-2 pr-2">{PORTFOLIO_POSITION_NAME_COLUMN[language]}</th>
                     <th className="text-right py-2 pr-2">{text.quantity}</th>
                     <th className="text-right py-2 pr-2">{text.avgCost}</th>
                     <th className="text-right py-2 pr-2">{text.lastPrice}</th>
@@ -2162,10 +2186,16 @@ const PortfolioPage: React.FC = () => {
                     const rowKey = `${row.accountId}-${row.symbol}-${row.market}`;
                     const analyzing = Boolean(analyzingPositionKeys[rowKey]);
                     const signal = signalByPositionKey.get(rowKey);
+                    const stockName = positionNames.get(toPositionNameKey(row.symbol, row.market));
                     return (
                     <tr key={rowKey} className="border-b border-white/5">
                       <td className="py-2 pr-2 text-secondary">{row.accountName}</td>
-                      <td className="py-2 pr-2 font-mono text-foreground">{row.symbol}</td>
+                      <td className="py-2 pr-2">
+                        {stockName && <div className="font-medium text-foreground">{stockName}</div>}
+                        <div className={`font-mono ${stockName ? 'text-xs text-secondary' : 'text-foreground'}`}>
+                          {row.symbol}
+                        </div>
+                      </td>
                       <td className="py-2 pr-2 text-right">{row.quantity.toFixed(2)}</td>
                       <td className="py-2 pr-2 text-right">{row.avgCost.toFixed(4)}</td>
                       <td className="py-2 pr-2 text-right">
