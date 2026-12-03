@@ -43,6 +43,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
+from starlette.middleware.gzip import GZipMiddleware
+from starlette.types import Receive, Scope, Send
 
 logger = logging.getLogger(__name__)
 
@@ -189,7 +191,17 @@ from src.services.stock_index_remote_service import (
 _STOCK_INDEX_FILENAME = "stocks.index.json"
 _STOCK_INDEX_HEADERS = {
     "Cache-Control": "no-cache",
+    "Accept-Ranges": "none",
 }
+
+
+class _StockIndexFileResponse(FileResponse):
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        # Consumers parse the index as one JSON document, never as byte ranges.
+        headers = scope.get("headers", [])
+        if any(name == b"range" for name, _ in headers):
+            scope = {**scope, "headers": [(name, value) for name, value in headers if name != b"range"]}
+        await GZipMiddleware(super().__call__, compresslevel=5)(scope, receive, send)
 
 
 def _bundled_stock_index_path() -> Path:
@@ -506,7 +518,7 @@ def create_app(static_dir: Optional[Path] = None) -> FastAPI:
                 status_code=404,
                 media_type="text/plain",
             )
-        return FileResponse(
+        return _StockIndexFileResponse(
             index_path,
             media_type="application/json",
             headers=_STOCK_INDEX_HEADERS,

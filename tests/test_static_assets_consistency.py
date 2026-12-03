@@ -390,6 +390,66 @@ def test_stock_index_route_falls_back_to_static_index(tmp_path: Path) -> None:
     assert response.json()[0][2] == "内置静态"
 
 
+def test_stock_index_route_returns_complete_json_for_range_request(tmp_path: Path) -> None:
+    from api import app as app_module
+
+    static_dir = tmp_path / "static"
+    index_path = static_dir / "stocks.index.json"
+    _write_stock_index(index_path, "平安银行", size=2)
+    client = TestClient(app_module.create_app(static_dir=static_dir))
+
+    with patch.object(app_module, "get_remote_stock_index_cache_path", return_value=tmp_path / "missing.json"), \
+         patch.object(app_module, "_schedule_stock_index_background_refresh"):
+        response = client.get("/stocks.index.json?_t=1", headers={"Range": "bytes=0-31"})
+        head_response = client.head("/stocks.index.json", headers={"Range": "bytes=0-31"})
+
+    assert response.status_code == 200
+    assert response.content == index_path.read_bytes()
+    assert response.json()[0][2] == "平安银行"
+    assert response.headers["accept-ranges"] == "none"
+    assert "content-range" not in response.headers
+    assert head_response.status_code == 200
+    assert head_response.headers["content-length"] == str(len(response.content))
+    assert head_response.content == b""
+
+
+def test_stock_index_route_compresses_complete_index_for_gzip_clients(tmp_path: Path) -> None:
+    import asyncio
+    import gzip
+
+    import httpx
+
+    from api import app as app_module
+
+    static_dir = tmp_path / "static"
+    index_path = static_dir / "stocks.index.json"
+    _write_stock_index(index_path, "平安银行", size=1000)
+    app = app_module.create_app(static_dir=static_dir)
+    original = index_path.read_bytes()
+
+    async def get_wire_responses():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
+            async with client.stream(
+                "GET", "/stocks.index.json", headers={"Accept-Encoding": "gzip", "Range": "bytes=0-31"}
+            ) as response:
+                body = b"".join([chunk async for chunk in response.aiter_raw()])
+            uncompressed = await client.get("/stocks.index.json", headers={"Accept-Encoding": "identity"})
+        return response, body, uncompressed
+
+    with patch.object(app_module, "get_remote_stock_index_cache_path", return_value=tmp_path / "missing.json"), \
+         patch.object(app_module, "_schedule_stock_index_background_refresh"):
+        response, encoded, uncompressed = asyncio.run(get_wire_responses())
+
+    assert response.status_code == 200
+    assert response.headers["content-encoding"] == "gzip"
+    assert "accept-encoding" in response.headers["vary"].lower()
+    assert len(encoded) < len(original) / 2
+    assert gzip.decompress(encoded) == original
+    assert uncompressed.status_code == 200
+    assert "content-encoding" not in uncompressed.headers
+    assert uncompressed.content == original
+
+
 def test_stock_index_route_does_not_parse_bundled_candidates_on_hot_path(tmp_path: Path) -> None:
     from api import app as app_module
     from api.app import create_app

@@ -1800,6 +1800,8 @@ A: Check if Actions is enabled, and if cron expression is correct (note it's UTC
 ## Portfolio Web Notes
 
 - The **Name and code** column shows the stock name above the original position code. If the stock index has no matching name, only the code is shown.
+  If all names are missing after deployment, check that `/stocks.index.json` returns a complete JSON document (HTTP `200`, not partial content `206`). This endpoint does not serve byte ranges.
+  Browsers that support gzip receive the compressed full index. If reading the index takes longer than 10 seconds, the browser console reports a timeout.
 - Select a stock name or code in **Positions** to jump to **Event records** and filter by that code from page one. The account and date filters stay in place. If you are viewing the cash ledger, the page switches to trades because cash entries are not tied to a stock. Clear the code filter to show records for all stocks again.
 
 ### Numeric validation for portfolio events and CSV imports

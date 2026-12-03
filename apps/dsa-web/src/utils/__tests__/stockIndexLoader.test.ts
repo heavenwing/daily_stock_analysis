@@ -142,7 +142,9 @@ describe('stockIndexLoader', () => {
             return Promise.reject(new Error('missing AbortSignal'));
           }
           return new Promise((_resolve, reject) => {
-            capturedSignal?.addEventListener('abort', () => reject(new Error('request aborted')));
+            capturedSignal?.addEventListener('abort', () => reject(
+              new DOMException('signal is aborted without reason', 'AbortError'),
+            ));
           });
         });
 
@@ -156,7 +158,7 @@ describe('stockIndexLoader', () => {
         expect(result.loaded).toBe(false);
         expect(result.fallback).toBe(true);
         expect(result.data).toEqual([]);
-        expect(result.error).toBeInstanceOf(Error);
+        expect(result.error?.message).toBe('Stock index request timed out after 10 seconds');
       } finally {
         vi.useRealTimers();
       }

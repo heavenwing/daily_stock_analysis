@@ -60,11 +60,14 @@ export async function loadStockIndex(): Promise<IndexLoadResult> {
       fallback: false,
     };
   } catch (error) {
-    console.error('[StockIndexLoader] Failed to load stock index:', error);
+    const loadError = abortController.signal.aborted
+      ? new Error(`Stock index request timed out after ${STOCK_INDEX_LOAD_TIMEOUT_MS / 1000} seconds`)
+      : error instanceof Error ? error : new Error(String(error));
+    console.error('[StockIndexLoader] Failed to load stock index:', loadError);
     return {
       data: [],
       loaded: false,
-      error: error as Error,
+      error: loadError,
       fallback: true,  // Load failed, fallback to old mode
     };
   } finally {
