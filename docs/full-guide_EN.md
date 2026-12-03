@@ -1800,6 +1800,7 @@ A: Check if Actions is enabled, and if cron expression is correct (note it's UTC
 ## Portfolio Web Notes
 
 - The **Name and code** column shows the stock name above the original position code. If the stock index has no matching name, only the code is shown.
+- Select a stock name or code in **Positions** to jump to **Event records** and filter by that code from page one. The account and date filters stay in place. If you are viewing the cash ledger, the page switches to trades because cash entries are not tied to a stock. Clear the code filter to show records for all stocks again.
 
 ### Numeric validation for portfolio events and CSV imports
 

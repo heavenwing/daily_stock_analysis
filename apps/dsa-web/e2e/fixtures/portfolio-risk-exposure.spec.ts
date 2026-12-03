@@ -62,7 +62,7 @@ for (const state of ['complete', 'missing-price', 'snapshot-error', 'invalid-top
       risk.concentration = { totalMarketValue: 0, topWeightPct: 0, alert: false, topPositions: [] };
     }
     await page.route('**/api/**', async (route) => {
-      const path = new URL(route.request().url()).pathname;
+      const { pathname: path, searchParams } = new URL(route.request().url());
       if (!path.startsWith('/api/')) return route.continue();
       let json: unknown = { items: [], total: 0, page: 1, pageSize: 20 };
       if (path.endsWith('/auth/status')) json = { authEnabled: false, loggedIn: true, setupState: 'no_password' };
@@ -72,6 +72,13 @@ for (const state of ['complete', 'missing-price', 'snapshot-error', 'invalid-top
         json = snapshot;
       } else if (path.endsWith('/portfolio/risk')) json = risk;
       else if (path.endsWith('/portfolio/import/brokers')) json = { brokers: [] };
+      else if (state === 'complete' && path.endsWith('/portfolio/trades')) {
+        const symbol = searchParams.get('symbol');
+        const items = positions.filter((row) => !symbol || row.symbol === symbol).map((row, id) => ({
+          id, symbol: row.symbol, tradeDate: '2026-10-01', side: 'buy', quantity: row.quantity, price: row.lastPrice,
+        }));
+        json = { items, total: items.length, page: 1, pageSize: 20 };
+      }
       await route.fulfill({ json });
     });
     await page.goto('/portfolio');
@@ -155,6 +162,21 @@ for (const state of ['complete', 'missing-price', 'snapshot-error', 'invalid-top
         await page.screenshot({ path: fullPage, fullPage: true, animations: 'disabled' });
         await testInfo.attach(`full-${state}-${viewport.width}`, { path: fullPage, contentType: 'image/png' });
       }
+    }
+    if (state === 'complete') {
+      const eventsHeading = page.getByRole('heading', { name: '事件记录' });
+      const events = eventsHeading.locator('xpath=..');
+      await expect(events.getByText(/AAPL 数量=/)).toBeAttached();
+      const stock = holdings.getByRole('button', { name: '贵州茅台 SH600519' });
+      await stock.press('Enter');
+      await expect(eventsHeading).toBeFocused();
+      await expect(eventsHeading).toBeInViewport();
+      await expect(events.getByPlaceholder('按股票代码筛选')).toHaveValue('SH600519');
+      await expect(events.getByText(/SH600519 数量=/)).toBeVisible();
+      await expect(events.getByText(/AAPL 数量=/)).toHaveCount(0);
+      const filteredScreenshot = testInfo.outputPath('portfolio-filtered-events-390.png');
+      await events.screenshot({ path: filteredScreenshot, animations: 'disabled' });
+      await testInfo.attach('filtered-events-390', { path: filteredScreenshot, contentType: 'image/png' });
     }
   });
 }

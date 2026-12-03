@@ -3159,6 +3159,62 @@ describe('PortfolioPage FX refresh', () => {
     expect(screen.queryByText('STALE_FX_SNAP')).not.toBeInTheDocument();
   });
 
+  it('filters trades by the selected position from page one without changing the account or side', async () => {
+    getSnapshot.mockImplementation(async ({ accountId }: { accountId?: number } = {}) => makeSnapshot({
+      accountId,
+      positions: [makePosition({ symbol: 'SH600519' })],
+    }));
+    listTrades.mockResolvedValue({ items: [], total: 25, page: 1, pageSize: 20 });
+
+    render(<PortfolioPage />);
+    await waitForInitialLoad();
+    fireEvent.change(screen.getAllByRole('combobox')[0], { target: { value: '1' } });
+    const sideSelect = screen.getByRole('option', { name: '全部买卖方向' }).closest('select')!;
+    fireEvent.change(sideSelect, { target: { value: 'buy' } });
+    const nextPage = screen.getByRole('button', { name: '下一页' });
+    await waitFor(() => expect(nextPage).toBeEnabled());
+    fireEvent.click(nextPage);
+    await waitFor(() => expect(listTrades).toHaveBeenLastCalledWith(expect.objectContaining({ page: 2 })));
+
+    listTrades.mockClear();
+    fireEvent.click(await screen.findByRole('button', { name: 'SH600519' }));
+    const symbolFilter = screen.getByPlaceholderText('按股票代码筛选');
+    expect(symbolFilter).toHaveValue('SH600519');
+    expect(screen.getByRole('heading', { name: '事件记录' })).toHaveFocus();
+    await waitFor(() => expect(listTrades).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      accountId: 1, side: 'buy', symbol: 'SH600519', page: 1,
+    })));
+
+    fireEvent.change(symbolFilter, { target: { value: '' } });
+    await waitFor(() => expect(listTrades).toHaveBeenLastCalledWith(expect.objectContaining({
+      accountId: 1, side: 'buy', symbol: undefined, page: 1,
+    })));
+  });
+
+  it('keeps corporate actions selected and switches cash records to trades when filtering a position', async () => {
+    getSnapshot.mockResolvedValue(makeSnapshot({ positions: [makePosition({ symbol: 'HK00700', market: 'hk' })] }));
+    render(<PortfolioPage />);
+    await waitForInitialLoad();
+    const eventTypeSelect = screen.getByRole('option', { name: '资金流水' }).closest('select')!;
+    const position = await screen.findByRole('button', { name: 'HK00700' });
+
+    fireEvent.change(eventTypeSelect, { target: { value: 'corporate' } });
+    fireEvent.click(position);
+    expect(eventTypeSelect).toHaveValue('corporate');
+    await waitFor(() => expect(listCorporateActions).toHaveBeenLastCalledWith(expect.objectContaining({
+      symbol: 'HK00700', page: 1,
+    })));
+
+    fireEvent.change(eventTypeSelect, { target: { value: 'cash' } });
+    expect(screen.queryByPlaceholderText('按股票代码筛选')).not.toBeInTheDocument();
+    fireEvent.click(position);
+    expect(eventTypeSelect).toHaveValue('trade');
+    expect(screen.getByPlaceholderText('按股票代码筛选')).toHaveValue('HK00700');
+    await waitFor(() => expect(listTrades).toHaveBeenLastCalledWith(expect.objectContaining({
+      symbol: 'HK00700', page: 1,
+    })));
+  });
+
   it('ignores stale page 2 ledger responses after returning to page 1 fails (OR-COR-3c284948)', async () => {
     const pendingPage2 = deferredPromise<{
       items: Array<Record<string, unknown>>;

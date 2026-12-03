@@ -774,6 +774,7 @@ const PortfolioPage: React.FC = () => {
   const snapshotLoadingRequestRef = useRef(0);
   const eventsRequestRef = useRef(0);
   const eventsCommittedSeqRef = useRef(0);
+  const eventRecordsHeadingRef = useRef<HTMLHeadingElement>(null);
   const activeQueryAccountIdRef = useRef<number | undefined>(queryAccountId);
   const activeSnapshotScopeKeyRef = useRef(snapshotScopeKey);
   const activeEventsScopeKeyRef = useRef(eventsScopeKey);
@@ -1076,6 +1077,13 @@ const PortfolioPage: React.FC = () => {
   const loadEvents = useCallback(async () => {
     await loadEventsPage(eventPage);
   }, [eventPage, loadEventsPage]);
+
+  const filterEventsByPosition = (symbol: string) => {
+    if (eventType === 'cash') setEventType('trade');
+    setEventSymbol(symbol);
+    setEventPage(1);
+    eventRecordsHeadingRef.current?.focus();
+  };
 
   const refreshPortfolioData = useCallback(async (page = eventPage) => {
     await Promise.all([loadSnapshotAndRisk(), loadEventsPage(page)]);
@@ -2191,10 +2199,16 @@ const PortfolioPage: React.FC = () => {
                     <tr key={rowKey} className="border-b border-white/5">
                       <td className="py-2 pr-2 text-secondary">{row.accountName}</td>
                       <td className="py-2 pr-2">
-                        {stockName && <div className="font-medium text-foreground">{stockName}</div>}
-                        <div className={`font-mono ${stockName ? 'text-xs text-secondary' : 'text-foreground'}`}>
-                          {row.symbol}
-                        </div>
+                        <button
+                          type="button"
+                          className="cursor-pointer rounded text-left text-primary underline decoration-dotted underline-offset-2 hover:decoration-solid focus-visible:ring-2 focus-visible:ring-primary/40"
+                          title={language === 'en' ? 'Filter event records by stock code' : '按股票代码筛选事件记录'}
+                          aria-controls="portfolio-event-records"
+                          onClick={() => filterEventsByPosition(row.symbol)}
+                        >
+                          {stockName && <span className="block font-medium">{stockName}</span>}
+                          <span className={`block font-mono ${stockName ? 'text-xs' : ''}`}>{row.symbol}</span>
+                        </button>
                       </td>
                       <td className="py-2 pr-2 text-right">{row.quantity.toFixed(2)}</td>
                       <td className="py-2 pr-2 text-right">{row.avgCost.toFixed(4)}</td>
@@ -2477,8 +2491,8 @@ const PortfolioPage: React.FC = () => {
         </Card>
 
         <Card padding="md">
-          <h3 className="text-sm font-semibold text-foreground mb-3">事件记录</h3>
-          <div className="space-y-2">
+          <h3 ref={eventRecordsHeadingRef} tabIndex={-1} className="text-sm font-semibold text-foreground mb-3">事件记录</h3>
+          <div id="portfolio-event-records" className="space-y-2">
             <div className="grid grid-cols-2 gap-2">
               <select className={PORTFOLIO_SELECT_CLASS} value={eventType} onChange={(e) => setEventType(e.target.value as EventType)}>
                 <option value="trade">交易流水</option>
