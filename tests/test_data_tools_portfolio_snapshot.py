@@ -128,6 +128,12 @@ class TestGetPortfolioSnapshotTool(unittest.TestCase):
         self.assertIn("error", invalid)
         self.assertIn("YYYY-MM-DD", invalid["error"])
 
+        diluted = _handle_get_portfolio_snapshot(account_id=1, cost_method="diluted")
+        self.assertEqual(diluted["status"], "ok")
+
+        bad_method = _handle_get_portfolio_snapshot(account_id=1, cost_method="lifo")
+        self.assertEqual(bad_method["error"], "cost_method must be fifo, avg, or diluted")
+
 
 if __name__ == "__main__":
     unittest.main()

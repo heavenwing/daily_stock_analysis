@@ -706,7 +706,7 @@ class PortfolioDailySnapshot(Base):
     id = Column(Integer, primary_key=True, autoincrement=True)
     account_id = Column(Integer, ForeignKey('portfolio_accounts.id'), nullable=False, index=True)
     snapshot_date = Column(Date, nullable=False, index=True)
-    cost_method = Column(String(8), nullable=False, default='fifo')  # fifo/avg
+    cost_method = Column(String(8), nullable=False, default='fifo')  # fifo/avg/diluted
     base_currency = Column(String(8), nullable=False, default='CNY')
     total_cash = Column(Float, nullable=False, default=0.0)
     total_market_value = Column(Float, nullable=False, default=0.0)

@@ -172,6 +172,7 @@ class PortfolioPositionItem(BaseModel):
 
 class PortfolioPositionAnalysisRequest(BaseModel):
     account_id: Optional[int] = Field(None, description="Optional account id; required when a symbol is held in multiple accounts")
+    cost_method: Literal["fifo", "avg", "diluted"] = Field("fifo", description="Cost method: fifo, avg, or diluted")
     analysis_phase: Literal["auto", "premarket", "intraday", "postmarket"] = "auto"
     force: bool = Field(False, description="Force refresh analysis inputs without bypassing duplicate in-flight tasks")
 

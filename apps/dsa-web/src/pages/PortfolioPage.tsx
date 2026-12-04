@@ -1301,6 +1301,7 @@ const PortfolioPage: React.FC = () => {
     try {
       const task = await portfolioApi.analyzePosition(row.symbol, {
         accountId: row.accountId,
+        ...(costMethod !== 'fifo' ? { costMethod } : {}),
         analysisPhase: 'auto',
         force: false,
       });
@@ -1900,6 +1901,7 @@ const PortfolioPage: React.FC = () => {
                 >
                   <option value="fifo">{text.fifo}</option>
                   <option value="avg">{text.avg}</option>
+                  <option value="diluted">{text.diluted}</option>
                 </select>
               </div>
               <div className="flex flex-wrap gap-2">

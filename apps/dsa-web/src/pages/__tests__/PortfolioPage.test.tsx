@@ -123,6 +123,7 @@ function makeAccounts(items: AccountItem[] = [{ id: 1, name: 'Main' }]) {
 
 function makeSnapshot(options: {
   accountId?: number;
+  costMethod?: 'fifo' | 'avg' | 'diluted';
   fxStale?: boolean;
   accountCount?: number;
   dataQuality?: string;
@@ -130,9 +131,10 @@ function makeSnapshot(options: {
   positions?: Array<Record<string, unknown>>;
 } = {}) {
   const accountId = options.accountId ?? 1;
+  const costMethod = options.costMethod ?? 'fifo';
   return {
     asOf: '2026-03-19',
-    costMethod: 'fifo' as const,
+    costMethod,
     currency: 'CNY',
     accountCount: options.accountCount ?? 1,
     totalCash: 1000,
@@ -154,7 +156,7 @@ function makeSnapshot(options: {
         market: 'us',
         baseCurrency: 'CNY',
         asOf: '2026-03-19',
-        costMethod: 'fifo' as const,
+        costMethod,
         totalCash: 1000,
         totalMarketValue: 2000,
         totalEquity: 3000,
@@ -3954,5 +3956,60 @@ describe('PortfolioPage FX refresh', () => {
     expect(await screen.findByText(/TRADE_B/)).toBeInTheDocument();
     expect(screen.queryByText('流水加载失败')).not.toBeInTheDocument();
     expect(screen.queryByText('暂无流水')).not.toBeInTheDocument();
+  });
+
+  it('supports switching to diluted cost method and forwards costMethod to position analysis', async () => {
+    getSnapshot.mockImplementation(async ({ costMethod }: { costMethod?: string } = {}) => makeSnapshot({
+      costMethod: (costMethod || 'fifo') as 'fifo' | 'avg' | 'diluted',
+      positions: [
+        makePosition({
+          symbol: '300502',
+          market: 'cn',
+          avgCost: costMethod === 'diluted' ? -2.5 : 221.515,
+          totalCost: costMethod === 'diluted' ? -500 : 44303,
+          lastPrice: 225,
+          marketValueBase: 45000,
+          unrealizedPnlBase: costMethod === 'diluted' ? 45500 : 697,
+          unrealizedPnlPct: costMethod === 'diluted' ? null : 1.57,
+        }),
+      ],
+    }));
+
+    render(<PortfolioPage />);
+    await waitForInitialLoad();
+
+    const costMethodSelect = screen.getAllByRole('combobox')[1];
+    expect(screen.getByRole('option', { name: '摊薄成本（A 股券商）' })).toBeInTheDocument();
+
+    fireEvent.change(costMethodSelect, { target: { value: 'diluted' } });
+
+    await waitFor(() => {
+      expect(getSnapshot).toHaveBeenLastCalledWith({
+        accountId: undefined,
+        costMethod: 'diluted',
+        includeRealtime: false,
+      });
+      expect(getRisk).toHaveBeenLastCalledWith({
+        accountId: undefined,
+        costMethod: 'diluted',
+        includeRealtime: false,
+      });
+    });
+
+    const row = (await screen.findByText('300502')).closest('tr') as HTMLTableRowElement;
+    expect(row).not.toBeNull();
+    expect(within(row).getByText('-2.5000')).toBeInTheDocument();
+    expect(within(row).getByText('--')).toBeInTheDocument();
+    expect(screen.getByText('成本法: DILUTED')).toBeInTheDocument();
+
+    fireEvent.click(within(row).getByRole('button', { name: '分析' }));
+    await waitFor(() => {
+      expect(analyzePosition).toHaveBeenCalledWith('300502', {
+        accountId: 1,
+        costMethod: 'diluted',
+        analysisPhase: 'auto',
+        force: false,
+      });
+    });
   });
 });

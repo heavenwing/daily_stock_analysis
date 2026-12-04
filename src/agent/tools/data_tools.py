@@ -570,8 +570,8 @@ def _handle_get_portfolio_snapshot(
 ) -> dict:
     """Get compact portfolio snapshot for account-aware suggestions."""
     method = (cost_method or "fifo").strip().lower()
-    if method not in {"fifo", "avg"}:
-        return {"error": "cost_method must be fifo or avg"}
+    if method not in {"fifo", "avg", "diluted"}:
+        return {"error": "cost_method must be fifo, avg, or diluted"}
 
     as_of_date = None
     if as_of:
@@ -632,10 +632,10 @@ get_portfolio_snapshot_tool = ToolDefinition(
         ToolParameter(
             name="cost_method",
             type="string",
-            description="Cost method: fifo or avg (default: fifo).",
+            description="Cost method: fifo, avg, or diluted (default: fifo).",
             required=False,
             default="fifo",
-            enum=["fifo", "avg"],
+            enum=["fifo", "avg", "diluted"],
         ),
         ToolParameter(
             name="include_positions",

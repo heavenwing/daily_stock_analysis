@@ -646,6 +646,63 @@ class PortfolioApiTestCase(unittest.TestCase):
         detail = resp.json()
         self.assertEqual(detail.get("error"), "validation_error")
 
+    def test_snapshot_risk_and_position_analysis_support_diluted_cost_method(self) -> None:
+        account_id = self._create_position(symbol="300502", quantity=200)
+        sell_resp = self.client.post(
+            "/api/v1/portfolio/trades",
+            json={
+                "account_id": account_id,
+                "symbol": "300502",
+                "trade_date": "2026-01-03",
+                "side": "sell",
+                "quantity": 100,
+                "price": 130,
+                "fee": 0,
+                "tax": 0,
+                "market": "cn",
+                "currency": "CNY",
+            },
+        )
+        self.assertEqual(sell_resp.status_code, 200, sell_resp.text)
+        self._save_close("300502", date(2026, 1, 4), 120.0)
+
+        snap_resp = self.client.get(
+            "/api/v1/portfolio/snapshot",
+            params={"account_id": account_id, "as_of": "2026-01-04", "cost_method": "diluted", "include_realtime": False},
+        )
+        self.assertEqual(snap_resp.status_code, 200, snap_resp.text)
+        snap = snap_resp.json()
+        self.assertEqual(snap["cost_method"], "diluted")
+        self.assertAlmostEqual(snap["accounts"][0]["positions"][0]["avg_cost"], 70.0, places=6)
+
+        risk_resp = self.client.get(
+            "/api/v1/portfolio/risk",
+            params={"account_id": account_id, "as_of": "2026-01-04", "cost_method": "DILUTED", "include_realtime": False},
+        )
+        self.assertEqual(risk_resp.status_code, 200, risk_resp.text)
+        self.assertEqual(risk_resp.json()["cost_method"], "diluted")
+
+        accepted_task = SimpleNamespace(
+            task_id="task-diluted-1",
+            trace_id="trace-diluted-1",
+            stock_code="300502",
+            analysis_phase="auto",
+        )
+        queue = MagicMock()
+        queue.submit_tasks_batch.return_value = ([accepted_task], [])
+        with patch(
+            "src.services.portfolio_service.PortfolioService._fetch_realtime_position_price",
+            return_value=(120.0, "unit-test"),
+        ), patch("api.v1.endpoints.portfolio.get_task_queue", return_value=queue):
+            analysis_resp = self.client.post(
+                "/api/v1/portfolio/positions/300502/analysis",
+                json={"account_id": account_id, "cost_method": "diluted"},
+            )
+        self.assertEqual(analysis_resp.status_code, 202, analysis_resp.text)
+        ctx = queue.submit_tasks_batch.call_args.kwargs["portfolio_context"]
+        self.assertEqual(ctx["cost_method"], "diluted")
+        self.assertAlmostEqual(ctx["avg_cost"], 70.0, places=6)
+
     def test_duplicate_trade_uid_returns_409(self) -> None:
         create_resp = self.client.post(
             "/api/v1/portfolio/accounts",

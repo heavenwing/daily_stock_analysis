@@ -141,6 +141,7 @@ export const portfolioApi = {
       `/api/v1/portfolio/positions/${encodeURIComponent(symbol)}/analysis`,
       {
         account_id: payload.accountId,
+        ...(payload.costMethod ? { cost_method: payload.costMethod } : {}),
         analysis_phase: payload.analysisPhase ?? 'auto',
         force: payload.force ?? false,
       },

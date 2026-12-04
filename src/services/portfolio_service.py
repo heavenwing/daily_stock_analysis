@@ -33,7 +33,7 @@ except Exception:  # pragma: no cover - optional dependency path
 EPS = 1e-8
 VALID_MARKETS = {"cn", "hk", "us", "jp", "kr", "tw", "au"}
 PARTIAL_VALUATION_MARKETS = {"jp", "kr", "tw", "au"}
-VALID_COST_METHODS = {"fifo", "avg"}
+VALID_COST_METHODS = {"fifo", "avg", "diluted"}
 VALID_SIDES = {"buy", "sell"}
 VALID_CASH_DIRECTIONS = {"in", "out"}
 VALID_CORPORATE_ACTIONS = {"cash_dividend", "split_adjustment"}
@@ -877,6 +877,14 @@ class PortfolioService:
                             key[0],
                             event_date,
                         )
+                    elif cost_method == "diluted":
+                        cost_basis = self._consume_diluted_position(
+                            avg_state[key],
+                            qty,
+                            proceeds_net,
+                            key[0],
+                            event_date,
+                        )
                     else:
                         cost_basis = self._consume_avg_position(
                             avg_state[key],
@@ -931,7 +939,10 @@ class PortfolioService:
                         avg_state=avg_state,
                     )
                     if qty_held > EPS:
-                        cash_balances[key[2]] += qty_held * per_share
+                        dividend_amount = qty_held * per_share
+                        cash_balances[key[2]] += dividend_amount
+                        if cost_method == "diluted":
+                            avg_state[key].total_cost -= dividend_amount
                 elif action_type == "split_adjustment":
                     split_ratio = float(event.split_ratio or 0.0)
                     if split_ratio <= 0:
@@ -1121,7 +1132,7 @@ class PortfolioService:
                 unrealized_base = 0.0
 
             unrealized_pct = None
-            if abs(cost_base) > EPS:
+            if cost_base > EPS:
                 unrealized_pct = unrealized_base / cost_base * 100.0
 
             position_rows.append(
@@ -1431,6 +1442,38 @@ class PortfolioService:
             state.quantity = 0.0
             state.total_cost = 0.0
         return cost_basis
+
+    @staticmethod
+    def _consume_diluted_position(
+        state: _AvgState,
+        quantity: float,
+        proceeds_net: float,
+        symbol: str,
+        trade_date: Optional[date] = None,
+    ) -> float:
+        if state.quantity + EPS < quantity:
+            raise PortfolioOversellError(
+                symbol=symbol,
+                trade_date=trade_date,
+                requested_quantity=quantity,
+                available_quantity=state.quantity,
+            )
+        if state.quantity <= EPS:
+            raise PortfolioOversellError(
+                symbol=symbol,
+                trade_date=trade_date,
+                requested_quantity=quantity,
+                available_quantity=0.0,
+            )
+        remaining = state.quantity - quantity
+        if remaining <= EPS:
+            cost_basis = state.total_cost
+            state.quantity = 0.0
+            state.total_cost = 0.0
+            return cost_basis
+        state.quantity = remaining
+        state.total_cost -= proceeds_net
+        return proceeds_net
 
     @staticmethod
     def _held_quantity(
@@ -1751,7 +1794,7 @@ class PortfolioService:
     def _normalize_cost_method(value: str) -> str:
         method = (value or "").strip().lower()
         if method not in VALID_COST_METHODS:
-            raise ValueError("cost_method must be fifo or avg")
+            raise ValueError("cost_method must be fifo, avg, or diluted")
         return method
 
     @staticmethod

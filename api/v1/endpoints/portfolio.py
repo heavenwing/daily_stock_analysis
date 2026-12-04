@@ -420,7 +420,7 @@ def delete_corporate_action(action_id: int) -> PortfolioDeleteResponse:
 def get_snapshot(
     account_id: Optional[int] = Query(None, description="Optional account id, default returns all accounts"),
     as_of: Optional[date] = Query(None, description="Snapshot date, default today"),
-    cost_method: str = Query("fifo", description="Cost method: fifo or avg"),
+    cost_method: str = Query("fifo", description="Cost method: fifo, avg, or diluted"),
     include_realtime: bool = Query(
         True,
         description="Whether today's snapshot should try realtime quotes before historical close fallback",
@@ -451,7 +451,12 @@ def get_snapshot(
 def analyze_position(symbol: str, request: PortfolioPositionAnalysisRequest) -> TaskAccepted | JSONResponse:
     service = PortfolioService()
     try:
-        context = _resolve_position_analysis_context(service, symbol=symbol, account_id=request.account_id)
+        context = _resolve_position_analysis_context(
+            service,
+            symbol=symbol,
+            account_id=request.account_id,
+            cost_method=request.cost_method,
+        )
     except HTTPException:
         raise
     except ValueError as exc:
@@ -497,12 +502,13 @@ def _resolve_position_analysis_context(
     *,
     symbol: str,
     account_id: Optional[int],
+    cost_method: str = "fifo",
 ) -> dict:
     target = service._normalize_symbol_for_position(symbol)
     if not target:
         raise ValueError("symbol must not be empty")
 
-    snapshot = service.get_portfolio_snapshot(account_id=account_id, cost_method="fifo")
+    snapshot = service.get_portfolio_snapshot(account_id=account_id, cost_method=cost_method)
     matches = []
     for account in snapshot.get("accounts") or []:
         for position in account.get("positions") or []:
@@ -655,7 +661,7 @@ def refresh_fx_rates(
 def get_risk_report(
     account_id: Optional[int] = Query(None, description="Optional account id"),
     as_of: Optional[date] = Query(None, description="Risk report date, default today"),
-    cost_method: str = Query("fifo", description="Cost method: fifo or avg"),
+    cost_method: str = Query("fifo", description="Cost method: fifo, avg, or diluted"),
     include_realtime: bool = Query(
         True,
         description="Whether today's risk snapshot should try realtime quotes before historical close fallback",

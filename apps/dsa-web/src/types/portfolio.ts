@@ -1,6 +1,6 @@
 import type { DecisionSignalItem } from './decisionSignals';
 
-export type PortfolioCostMethod = 'fifo' | 'avg';
+export type PortfolioCostMethod = 'fifo' | 'avg' | 'diluted';
 export type PortfolioSide = 'buy' | 'sell';
 export type PortfolioCashDirection = 'in' | 'out';
 export type PortfolioCorporateActionType = 'cash_dividend' | 'split_adjustment';
@@ -52,6 +52,7 @@ export interface PortfolioPositionItem {
 
 export interface PortfolioPositionAnalysisRequest {
   accountId?: number;
+  costMethod?: PortfolioCostMethod;
   analysisPhase?: 'auto' | 'premarket' | 'intraday' | 'postmarket';
   force?: boolean;
 }

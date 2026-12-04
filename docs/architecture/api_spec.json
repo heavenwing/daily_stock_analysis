@@ -2619,11 +2619,11 @@
             "required": false,
             "schema": {
               "type": "string",
-              "description": "Cost method: fifo or avg",
+              "description": "Cost method: fifo, avg, or diluted",
               "default": "fifo",
               "title": "Cost Method"
             },
-            "description": "Cost method: fifo or avg"
+            "description": "Cost method: fifo, avg, or diluted"
           },
           {
             "name": "include_realtime",

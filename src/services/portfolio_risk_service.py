@@ -60,6 +60,7 @@ class PortfolioRiskService:
             cost_method=cost_method,
             include_realtime=include_realtime,
         )
+        normalized_cost_method = str(snapshot.get("cost_method") or cost_method).strip().lower()
 
         thresholds = {
             "concentration_alert_pct": float(getattr(self.config, "portfolio_risk_concentration_alert_pct", 35.0)),
@@ -82,14 +83,14 @@ class PortfolioRiskService:
         self._ensure_drawdown_snapshot_window(
             account_id=account_id,
             as_of_date=as_of_date,
-            cost_method=cost_method,
+            cost_method=normalized_cost_method,
             lookback_days=thresholds["lookback_days"],
             include_realtime=include_realtime,
         )
         drawdown = self._build_drawdown(
             account_id=account_id,
             as_of_date=as_of_date,
-            cost_method=cost_method,
+            cost_method=normalized_cost_method,
             threshold_pct=thresholds["drawdown_alert_pct"],
             lookback_days=thresholds["lookback_days"],
         )
@@ -99,7 +100,7 @@ class PortfolioRiskService:
         return {
             "as_of": as_of_date.isoformat(),
             "account_id": account_id,
-            "cost_method": cost_method,
+            "cost_method": normalized_cost_method,
             "currency": snapshot["currency"],
             "thresholds": thresholds,
             "concentration": concentration,

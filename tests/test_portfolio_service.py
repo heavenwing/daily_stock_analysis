@@ -1433,6 +1433,149 @@ class PortfolioServiceTestCase(unittest.TestCase):
                     with repo.portfolio_write_session():
                         pass
 
+    def test_diluted_cost_matches_cn_broker_swing_trades_and_conserves_total_pnl(self) -> None:
+        account = self.service.create_account(name="Main", broker="国泰海通君弘", market="cn", base_currency="CNY")
+        aid = account["id"]
+        self.service.record_cash_ledger(
+            account_id=aid,
+            event_date=date(2026, 11, 1),
+            direction="in",
+            amount=100000,
+            currency="CNY",
+        )
+        trades = [
+            (date(2026, 11, 10), "buy", 100, 186.00, 5.0, 0.0),
+            (date(2026, 11, 16), "buy", 100, 170.00, 5.0, 0.0),
+            (date(2026, 11, 27), "sell", 100, 208.60, 5.0, 10.43),
+            (date(2026, 12, 1), "buy", 100, 221.01, 5.0, 0.0),
+            (date(2026, 12, 2), "buy", 100, 222.02, 5.0, 0.0),
+            (date(2026, 12, 2), "sell", 40, 225.00, 1.97, 4.50),
+            (date(2026, 12, 2), "sell", 60, 225.00, 2.95, 6.75),
+        ]
+        for trade_date, side, qty, price, fee, tax in trades:
+            self.service.record_trade(
+                account_id=aid,
+                symbol="300502",
+                trade_date=trade_date,
+                side=side,
+                quantity=qty,
+                price=price,
+                fee=fee,
+                tax=tax,
+                market="cn",
+                currency="CNY",
+            )
+        self._save_close("300502", date(2026, 12, 3), 225.00)
+
+        fifo = self.service.get_portfolio_snapshot(account_id=aid, as_of=date(2026, 12, 3), cost_method="fifo")["accounts"][0]
+        avg = self.service.get_portfolio_snapshot(account_id=aid, as_of=date(2026, 12, 3), cost_method="avg")["accounts"][0]
+        diluted = self.service.get_portfolio_snapshot(account_id=aid, as_of=date(2026, 12, 3), cost_method="diluted")["accounts"][0]
+
+        self.assertAlmostEqual(fifo["total_equity"], avg["total_equity"], places=6)
+        self.assertAlmostEqual(fifo["total_equity"], diluted["total_equity"], places=6)
+        self.assertAlmostEqual(
+            fifo["realized_pnl"] + fifo["unrealized_pnl"],
+            diluted["realized_pnl"] + diluted["unrealized_pnl"],
+            places=6,
+        )
+
+        pos = diluted["positions"][0]
+        self.assertAlmostEqual(pos["quantity"], 200.0, places=6)
+        self.assertAlmostEqual(pos["avg_cost"], 182.973, places=6)
+        self.assertAlmostEqual(pos["total_cost"], 36594.6, places=6)
+        self.assertAlmostEqual(diluted["realized_pnl"], 0.0, places=6)
+
+    def test_diluted_cost_handles_negative_cost_full_close_reopen_and_dividends(self) -> None:
+        account = self.service.create_account(name="Main", broker="Demo", market="cn", base_currency="CNY")
+        aid = account["id"]
+        self.service.record_cash_ledger(
+            account_id=aid,
+            event_date=date(2026, 1, 1),
+            direction="in",
+            amount=10000,
+            currency="CNY",
+        )
+        self.service.record_trade(
+            account_id=aid,
+            symbol="600519",
+            trade_date=date(2026, 1, 2),
+            side="buy",
+            quantity=200,
+            price=10.0,
+            market="cn",
+            currency="CNY",
+        )
+        self.service.record_corporate_action(
+            account_id=aid,
+            symbol="600519",
+            effective_date=date(2026, 1, 3),
+            action_type="cash_dividend",
+            cash_dividend_per_share=1.0,
+            market="cn",
+            currency="CNY",
+        )
+        self.service.record_corporate_action(
+            account_id=aid,
+            symbol="600519",
+            effective_date=date(2026, 1, 4),
+            action_type="split_adjustment",
+            split_ratio=2.0,
+            market="cn",
+            currency="CNY",
+        )
+        self._save_close("600519", date(2026, 1, 4), 4.5)
+
+        # 200 shares @ 10 (2000) -> 1.0/sh dividend (-200 -> 1800) -> 2x split (400 shares @ 4.50)
+        after_corp = self.service.get_portfolio_snapshot(account_id=aid, as_of=date(2026, 1, 4), cost_method="diluted")["accounts"][0]
+        self.assertAlmostEqual(after_corp["positions"][0]["quantity"], 400.0, places=6)
+        self.assertAlmostEqual(after_corp["positions"][0]["avg_cost"], 4.5, places=6)
+
+        # Profitable partial sell drives remaining diluted cost negative (-200 total, -2.0/share).
+        self.service.record_trade(
+            account_id=aid,
+            symbol="600519",
+            trade_date=date(2026, 1, 5),
+            side="sell",
+            quantity=300,
+            price=2000.0 / 300.0,
+            market="cn",
+            currency="CNY",
+        )
+        self._save_close("600519", date(2026, 1, 5), 6.0)
+        neg_snap = self.service.get_portfolio_snapshot(account_id=aid, as_of=date(2026, 1, 5), cost_method="diluted")["accounts"][0]
+        neg_pos = neg_snap["positions"][0]
+        self.assertAlmostEqual(neg_pos["avg_cost"], -2.0, places=6)
+        self.assertAlmostEqual(neg_pos["unrealized_pnl_base"], 800.0, places=6)
+        self.assertIsNone(neg_pos["unrealized_pnl_pct"])
+        self.assertAlmostEqual(neg_snap["realized_pnl"], 0.0, places=6)
+
+        # Full liquidation realizes the entire cycle PnL (600 - (-200) = +800) and resets the cycle.
+        self.service.record_trade(
+            account_id=aid,
+            symbol="600519",
+            trade_date=date(2026, 1, 6),
+            side="sell",
+            quantity=100,
+            price=6.0,
+            market="cn",
+            currency="CNY",
+        )
+        self.service.record_trade(
+            account_id=aid,
+            symbol="600519",
+            trade_date=date(2026, 1, 7),
+            side="buy",
+            quantity=100,
+            price=7.5,
+            market="cn",
+            currency="CNY",
+        )
+        self._save_close("600519", date(2026, 1, 7), 8.0)
+        reopened = self.service.get_portfolio_snapshot(account_id=aid, as_of=date(2026, 1, 7), cost_method="diluted")["accounts"][0]
+        self.assertAlmostEqual(reopened["realized_pnl"], 800.0, places=6)
+        self.assertAlmostEqual(reopened["positions"][0]["avg_cost"], 7.5, places=6)
+        self.assertAlmostEqual(reopened["positions"][0]["unrealized_pnl_base"], 50.0, places=6)
+
 
 if __name__ == "__main__":
     unittest.main()
