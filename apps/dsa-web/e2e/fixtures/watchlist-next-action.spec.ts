@@ -24,7 +24,8 @@ test('watchlist signals stay readable and accessible at sidebar widths', async (
             React.createElement(HomeStockWorkspace, {
               activeTab: 'watchlist', onTabChange: noop, watchlistRows: ${JSON.stringify(rows)},
               watchlistLoading: false, watchlistActioning: false, watchlistMessage: null,
-              onAddToWatchlist: noop, onRemoveFromWatchlist: noop, onRefreshWatchlist: noop,
+              onAddToWatchlist: async (code) => { document.documentElement.dataset.addedCode = code; },
+              onRemoveFromWatchlist: noop, onRefreshWatchlist: noop,
               onAnalyzeWatchlist: async (mode) => { document.documentElement.dataset.analysisMode = mode; },
               isBatchAnalyzing: false, batchStatus: null, todayItems: [], isLoadingTodayItems: false,
               todayLoadError: false, watchlistAnalyzedTodayCount: 1, historyItems: [],
@@ -43,6 +44,9 @@ test('watchlist signals stay readable and accessible at sidebar widths', async (
   );
   await page.getByRole('button', { name: '仅未分析', exact: true }).click();
   await expect(page.locator('html')).toHaveAttribute('data-analysis-mode', 'pending');
+  const codeInput = page.getByRole('textbox', { name: '股票代码' });
+  const search = page.getByRole('button', { name: '搜索自选股' });
+  const add = page.getByRole('button', { name: '添加自选股' });
   for (const width of [900, 1280, 390]) {
     await page.setViewportSize({ width, height: 1200 });
     const workspace = page.getByTestId('home-stock-workspace');
@@ -56,5 +60,24 @@ test('watchlist signals stay readable and accessible at sidebar widths', async (
     const screenshot = testInfo.outputPath(`watchlist-signals-${width}.png`);
     await workspace.screenshot({ path: screenshot, animations: 'disabled' });
     await testInfo.attach(`watchlist-${width}`, { path: screenshot, contentType: 'image/png' });
+
+    await codeInput.fill('aap');
+    const searchBox = await search.boundingBox();
+    const addBox = await add.boundingBox();
+    if (!searchBox || !addBox) throw new Error('Expected both watchlist action buttons to be visible');
+    expect(searchBox.y).toBe(addBox.y);
+    expect(searchBox.x + searchBox.width).toBeLessThanOrEqual(addBox.x);
+    await search.click();
+    await expect(page.getByRole('status')).toHaveText('匹配 1/3 项');
+    await expect(page.getByTestId('watchlist-row-AAPL')).toBeVisible();
+    await expect(page.getByTestId('watchlist-row-600519')).not.toBeVisible();
+    expect(await workspace.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true);
+    const searchScreenshot = testInfo.outputPath(`watchlist-search-${width}.png`);
+    await workspace.screenshot({ path: searchScreenshot, animations: 'disabled' });
+    await testInfo.attach(`watchlist-search-${width}`, { path: searchScreenshot, contentType: 'image/png' });
+    await codeInput.clear();
   }
+  await codeInput.fill('MSFT');
+  await codeInput.press('Enter');
+  await expect(page.locator('html')).toHaveAttribute('data-added-code', 'MSFT');
 });

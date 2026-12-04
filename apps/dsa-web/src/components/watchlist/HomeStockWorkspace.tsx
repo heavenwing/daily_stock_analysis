@@ -10,6 +10,7 @@ import {
   Play,
   Plus,
   RefreshCw,
+  Search,
   Star,
   Trash2,
 } from 'lucide-react';
@@ -417,12 +418,17 @@ export const HomeStockWorkspace: React.FC<HomeStockWorkspaceProps> = ({
 }) => {
   const { t } = useUiLanguage();
   const [draftCode, setDraftCode] = useState('');
+  const [searchCode, setSearchCode] = useState('');
   // PR #2312: the notice carries the *triggering row's own* identity
   // (code + assetType). Reusing the candidate row's assetType for the notice
   // code would let an index row and a same-code stock row cross-match (e.g.
   // notice code ``000016.SH`` classified with the stock row's asset type folds
   // to stock ``000016`` and attaches to the wrong row).
   const [workspaceNotice, setWorkspaceNotice] = useState<{ code: string; assetType: AssetAwareAssetType } | null>(null);
+  const trimmedDraftCode = draftCode.trim();
+  const filteredWatchlistRows = searchCode
+    ? watchlistRows.filter(({ code }) => code.toUpperCase().includes(searchCode))
+    : watchlistRows;
   const pendingWatchlistCount = watchlistRows.filter(isWatchlistRowPendingAnalysis).length;
   const isTodayStatusUnavailable = watchlistRows.some((row) => row.isTodayStatusLoading || row.isTodayStatusUnknown);
   const topTodayItem = todayItems[0];
@@ -457,10 +463,12 @@ export const HomeStockWorkspace: React.FC<HomeStockWorkspaceProps> = ({
 
   const handleAddSubmit = (event: React.FormEvent) => {
     event.preventDefault();
-    const code = draftCode.trim();
-    if (!code) return;
+    if (!trimmedDraftCode) return;
     setWorkspaceNotice(null);
-    void onAddToWatchlist(code).then(() => setDraftCode(''));
+    void onAddToWatchlist(trimmedDraftCode).then(() => {
+      setDraftCode('');
+      setSearchCode('');
+    });
   };
 
   const handleWatchlistRowOpen = (row: HomeWatchlistRow) => {
@@ -543,7 +551,11 @@ export const HomeStockWorkspace: React.FC<HomeStockWorkspaceProps> = ({
               leading={<Star className="h-4 w-4 text-primary" aria-hidden="true" />}
               actions={(
                 <div className="flex items-center gap-1.5">
-                  <span className="text-[11px] text-muted-text">{t('common.itemsCount', { count: watchlistRows.length })}</span>
+                  <span role="status" className="text-[11px] text-muted-text">
+                    {searchCode && watchlistRows.length > 0
+                      ? t('watchlist.searchCount', { count: filteredWatchlistRows.length, total: watchlistRows.length })
+                      : t('common.itemsCount', { count: watchlistRows.length })}
+                  </span>
                   <Button
                     type="button"
                     variant="ghost"
@@ -595,21 +607,40 @@ export const HomeStockWorkspace: React.FC<HomeStockWorkspaceProps> = ({
                 {t('watchlist.analyzePending')}
               </Button>
             </div>
-            <form className="grid grid-cols-[minmax(0,1fr)_auto] gap-2" onSubmit={handleAddSubmit}>
+            <form className="grid grid-cols-[minmax(0,1fr)_auto_auto] gap-2" onSubmit={handleAddSubmit}>
               <Input
                 value={draftCode}
-                onChange={(event) => setDraftCode(event.target.value)}
-                placeholder={t('watchlist.addPlaceholder')}
+                onChange={(event) => {
+                  const code = event.target.value;
+                  setDraftCode(code);
+                  if (!code.trim()) setSearchCode('');
+                }}
+                placeholder={t('watchlist.codePlaceholder')}
                 className="h-8 rounded-lg px-3 text-xs"
                 disabled={watchlistActioning}
-                aria-label={t('watchlist.addPlaceholder')}
+                aria-label={t('watchlist.codeLabel')}
               />
+              <Button
+                type="button"
+                size="sm"
+                variant="secondary"
+                className="h-8 w-8 px-0"
+                disabled={!trimmedDraftCode || watchlistLoading || watchlistActioning || watchlistRows.length === 0}
+                aria-label={t('watchlist.search')}
+                title={t('watchlist.search')}
+                onClick={() => {
+                  setWorkspaceNotice(null);
+                  setSearchCode(trimmedDraftCode.toUpperCase());
+                }}
+              >
+                <Search className="h-4 w-4" aria-hidden="true" />
+              </Button>
               <Button
                 type="submit"
                 size="sm"
                 variant="secondary"
                 className="h-8 w-8 px-0"
-                disabled={!draftCode.trim() || watchlistActioning}
+                disabled={!trimmedDraftCode || watchlistActioning}
                 isLoading={watchlistActioning}
                 aria-label={t('watchlist.add')}
               >
@@ -669,13 +700,19 @@ export const HomeStockWorkspace: React.FC<HomeStockWorkspaceProps> = ({
               title={t('watchlist.emptyTitle')}
               description={t('watchlist.emptyDescription')}
             />
+          ) : filteredWatchlistRows.length === 0 ? (
+            <DashboardStateBlock
+              compact
+              title={t('watchlist.searchEmptyTitle')}
+              description={t('watchlist.searchEmptyDescription')}
+            />
           ) : (
             <div className="space-y-1.5">
               <div className="flex items-center gap-2 text-[11px] text-muted-text">
                 <ArrowDownWideNarrow className="h-3.5 w-3.5" aria-hidden="true" />
                 {t('watchlist.listHint')}
               </div>
-              {watchlistRows.map((row) => (
+              {filteredWatchlistRows.map((row) => (
                 <WatchlistRowItem
                   key={row.code}
                   row={row}

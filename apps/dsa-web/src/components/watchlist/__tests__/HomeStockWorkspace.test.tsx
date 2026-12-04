@@ -32,7 +32,9 @@ function renderWorkspace({
   language?: 'zh' | 'en';
 }) {
   const onHistoryItemClick = vi.fn();
+  const onAddToWatchlist = vi.fn().mockResolvedValue(undefined);
   const onRemoveFromWatchlist = vi.fn().mockResolvedValue(undefined);
+  const onAnalyzeWatchlist = vi.fn().mockResolvedValue(undefined);
   window.localStorage.setItem(UI_LANGUAGE_STORAGE_KEY, language);
 
   const renderView = (rows: HomeWatchlistRow[]) => (
@@ -44,10 +46,10 @@ function renderWorkspace({
         watchlistLoading={false}
         watchlistActioning={false}
         watchlistMessage={null}
-        onAddToWatchlist={vi.fn().mockResolvedValue(undefined)}
+        onAddToWatchlist={onAddToWatchlist}
         onRemoveFromWatchlist={onRemoveFromWatchlist}
         onRefreshWatchlist={vi.fn().mockResolvedValue(undefined)}
-        onAnalyzeWatchlist={vi.fn().mockResolvedValue(undefined)}
+        onAnalyzeWatchlist={onAnalyzeWatchlist}
         isBatchAnalyzing={false}
         batchStatus={null}
         todayItems={[]}
@@ -65,12 +67,60 @@ function renderWorkspace({
 
   return {
     onHistoryItemClick,
+    onAddToWatchlist,
     onRemoveFromWatchlist,
+    onAnalyzeWatchlist,
     rerenderWatchlistRows: (rows: HomeWatchlistRow[]) => view.rerender(renderView(rows)),
   };
 }
 
 describe('HomeStockWorkspace', () => {
+  it('filters only visible watchlist rows when Search is clicked and restores them when cleared', () => {
+    const { onAddToWatchlist, onAnalyzeWatchlist } = renderWorkspace({
+      watchlistRows: [
+        { code: 'AAPL', analyzedToday: true },
+        { code: '600519', analyzedToday: false },
+      ],
+    });
+    const input = screen.getByRole('textbox', { name: '股票代码' });
+    const search = screen.getByRole('button', { name: '搜索自选股' });
+
+    fireEvent.change(input, { target: { value: '  aa  ' } });
+    expect(screen.getByTestId('watchlist-row-600519')).toBeVisible();
+    fireEvent.click(search);
+
+    expect(screen.getByTestId('watchlist-row-AAPL')).toBeVisible();
+    expect(screen.queryByTestId('watchlist-row-600519')).not.toBeInTheDocument();
+    expect(screen.getByRole('status')).toHaveTextContent('匹配 1/2 项');
+    expect(screen.getByText('今日待分析 1')).toBeVisible();
+    expect(onAddToWatchlist).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: '仅未分析' }));
+    expect(onAnalyzeWatchlist).toHaveBeenCalledWith('pending');
+
+    fireEvent.change(input, { target: { value: '' } });
+    expect(screen.getByTestId('watchlist-row-600519')).toBeVisible();
+    expect(search).toBeDisabled();
+  });
+
+  it('shows a no-match state without preventing a code from being added', async () => {
+    const { onAddToWatchlist } = renderWorkspace({
+      watchlistRows: [{ code: 'AAPL', analyzedToday: false }],
+    });
+    const input = screen.getByRole('textbox', { name: '股票代码' });
+
+    fireEvent.change(input, { target: { value: 'MSFT' } });
+    fireEvent.click(screen.getByRole('button', { name: '搜索自选股' }));
+
+    expect(screen.getByText('没有匹配的自选股')).toBeVisible();
+    expect(screen.queryByText('暂无自选股')).not.toBeInTheDocument();
+    expect(onAddToWatchlist).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole('button', { name: '添加自选股' }));
+    expect(onAddToWatchlist).toHaveBeenCalledWith('MSFT');
+    await waitFor(() => expect(input).toHaveValue(''));
+    expect(screen.getByTestId('watchlist-row-AAPL')).toBeVisible();
+  });
+
   it('uses the mobile scroll-shell contract for watchlist and today content', () => {
     renderWorkspace({ watchlistRows: [] });
 
