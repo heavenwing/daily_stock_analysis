@@ -49,6 +49,17 @@ from src.llm.sse import iter_sse_json_events
 
 logger = logging.getLogger(__name__)
 
+_GEMINI_SKIP_THOUGHT_SIGNATURE = "skip_thought_signature_validator"
+_GEMINI_STRICT_THOUGHT_SIGNATURE_RE = re.compile(
+    r"(?:^|[/.:])gemini-(?:[3-9]|\d{2,})(?:[.\-]|$)"
+)
+
+
+def _requires_gemini_thought_signature(wire_model: str) -> bool:
+    """Return True for Gemini 3+ / 4+ models that enforce thoughtSignature on functionCall turns."""
+    return bool(_GEMINI_STRICT_THOUGHT_SIGNATURE_RE.search(str(wire_model or "").strip().lower()))
+
+
 _GEMINI_ALLOWED_EXTRA_BODY_KEYS: frozenset[str] = frozenset(
     {
         "generationConfig",
@@ -128,6 +139,8 @@ _FILTERED_KWARGS = frozenset(
         "_dsa_force_max_tokens",
         "_dsa_disable_stream_options",
         "_dsa_disable_response_format",
+        "_dsa_omit_params",
+        "_dsa_requested_temperature",
     }
 )
 
@@ -151,6 +164,10 @@ def _merge_request_defaults(
             merged[k] = v
     if kwargs.get("_dsa_disable_response_format"):
         merged.pop("response_format", None)
+    omit_params = kwargs.get("_dsa_omit_params")
+    if isinstance(omit_params, (tuple, list, set, frozenset)):
+        for param in omit_params:
+            merged.pop(str(param), None)
     return merged
 
 
@@ -684,6 +701,27 @@ def build_gemini_payload(
                     user_parts.append(converted)
         _append_gemini_turn(contents, role="user", parts=user_parts)
 
+    # Gemini 3+ / Gemini 4 Hydrogen require a thoughtSignature on the first functionCall
+    # of each model turn. For cross-model replayed tool history whose source signatures
+    # were stripped, attach Google's official bypass sentinel to the first functionCall
+    # part of any model turn lacking a thoughtSignature (never to subsequent parallel
+    # functionCall parts in the same turn).
+    if _requires_gemini_thought_signature(wire_model):
+        for turn in contents:
+            if turn.get("role") != "model":
+                continue
+            parts = turn.get("parts") or []
+            fc_parts = [
+                p
+                for p in parts
+                if isinstance(p, dict) and isinstance(p.get("functionCall"), Mapping)
+            ]
+            if fc_parts and not any(
+                p.get("thoughtSignature") or p.get("thought_signature")
+                for p in fc_parts
+            ):
+                fc_parts[0]["thoughtSignature"] = _GEMINI_SKIP_THOUGHT_SIGNATURE
+
     body: Dict[str, Any] = {"contents": contents}
     if system_parts:
         body["systemInstruction"] = {"parts": system_parts}
@@ -728,7 +766,11 @@ def build_gemini_payload(
         gen_cfg["thinkingConfig"] = copy.deepcopy(dict(kwargs["thinking_config"]))
     elif "thinkingConfig" not in gen_cfg and kwargs.get("reasoning_effort") is not None:
         effort = str(kwargs["reasoning_effort"]).strip().lower()
-        if effort in _GEMINI_REASONING_EFFORT_BUDGETS:
+        if wire_model.lower() in {"gemini-4-hydrogen", "gemini-4-neon"}:
+            level = {"none": "low", "off": "low", "disabled": "low", "minimal": "low", "max": "xhigh"}.get(effort, effort)
+            if level in {"low", "medium", "high", "xhigh"}:
+                gen_cfg["thinkingConfig"] = {"thinkingLevel": level.upper()}
+        elif effort in _GEMINI_REASONING_EFFORT_BUDGETS:
             budget = _GEMINI_REASONING_EFFORT_BUDGETS[effort]
             # P2: Gemini 2.5 Pro cannot disable thinking (thinkingBudget=0 returns HTTP 400).
             if budget == 0 and "gemini-2.5-pro" in str(wire_model or "").lower():

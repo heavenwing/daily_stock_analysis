@@ -46,6 +46,7 @@ from src.llm.native_types import (
     NativeAuthenticationError,
     NativeBadRequestError,
     NativeCompletionResponse,
+    NativeConfigError,
     NativeConnectionError,
     NativeContentFilterError,
     NativeContextWindowExceededError,
@@ -83,6 +84,11 @@ class _PooledClientEntry:
 
 _POOLED_CLIENTS_LOCK = threading.Lock()
 _POOLED_CLIENTS: Dict[Tuple[bool, str, str, str, str, str, str, str, str, str, str], _PooledClientEntry] = {}
+_POOLED_CLIENT_LIMITS = httpx.Limits(
+    max_keepalive_connections=32,
+    max_connections=100,
+    keepalive_expiry=45.0,
+)
 
 
 def _current_proxy_env_key() -> Tuple[str, str, str, str, str, str, str, str, str, str]:
@@ -112,6 +118,7 @@ def _acquire_pooled_client_entry(*, trust_env: bool = True) -> _PooledClientEntr
                 client=httpx.Client(
                     trust_env=trust_env,
                     follow_redirects=False,
+                    limits=_POOLED_CLIENT_LIMITS,
                 )
             )
             _POOLED_CLIENTS[cache_key] = entry
@@ -147,6 +154,7 @@ def get_pooled_httpx_client(*, trust_env: bool = True) -> httpx.Client:
                 client=httpx.Client(
                     trust_env=trust_env,
                     follow_redirects=False,
+                    limits=_POOLED_CLIENT_LIMITS,
                 )
             )
             _POOLED_CLIENTS[cache_key] = entry
@@ -237,8 +245,22 @@ def build_attempt_httpx_timeout(raw_timeout: Any, remaining_seconds: Optional[fl
             return httpx.Timeout(connect=connect_t, read=read_t, write=read_t, pool=connect_t)
         except (TypeError, ValueError):
             pass
-    effective = remaining_seconds if remaining_seconds is not None else 120.0
-    return httpx.Timeout(max(0.001, float(effective)))
+    scalar = normalize_timeout_seconds(raw_timeout, default_seconds=120.0)
+    if remaining_seconds is not None and scalar is not None:
+        raw_effective = min(float(scalar), float(remaining_seconds))
+    elif remaining_seconds is not None:
+        raw_effective = float(remaining_seconds)
+    elif scalar is not None:
+        raw_effective = float(scalar)
+    else:
+        raw_effective = 120.0
+    effective = max(0.001, raw_effective)
+    return httpx.Timeout(
+        connect=min(10.0, effective),
+        read=effective,
+        write=min(30.0, effective),
+        pool=min(10.0, effective),
+    )
 
 
 def _compute_call_deadline(
@@ -298,6 +320,31 @@ def _is_fail_fast_error(exc: Exception) -> bool:
             NativeContentFilterError,
         ),
     )
+
+
+def _record_azure_preparation_failure(
+    entry: DeploymentSpec,
+    exc: NativeAPIError,
+    pool: Optional[DeploymentPool],
+    bad_auth_ids: set[str],
+    deadline: Optional[float],
+    clock: Callable[[], float],
+) -> bool:
+    """Record a deployment-local credential failure and return whether routing may continue."""
+    if pool is None or entry.auth_mode != "azure_default_credential":
+        return False
+    if isinstance(exc, NativeAuthenticationError) or (
+        isinstance(exc, NativeConfigError) and exc.error_code == "azure_auth_dependency_missing"
+    ):
+        bad_auth_ids.add(entry.deployment_id)
+        status_code = exc.status_code
+    elif isinstance(exc, NativeTimeoutError):
+        status_code = exc.status_code or 408
+    else:
+        return False
+    pool.mark_failure(entry.deployment_id, status_code=status_code)
+    logger.warning("[NativeLLM] Azure authentication failed for deployment %s: %s", entry.deployment_id, exc.error_code)
+    return deadline is None or clock() < deadline
 
 
 def _is_json_content_type(content_type: Optional[str]) -> bool:
@@ -672,9 +719,17 @@ def execute_pooled_completion(
             if remaining is not None:
                 attempt_kwargs["_dsa_auth_timeout"] = remaining
 
-            url, headers, payload, prepared_timeout = prepare_request_fn(
-                entry, messages, False, attempt_kwargs
-            )
+            try:
+                url, headers, payload, prepared_timeout = prepare_request_fn(
+                    entry, messages, False, attempt_kwargs
+                )
+            except NativeAPIError as exc:
+                if not _record_azure_preparation_failure(
+                    entry, exc, pool if using_pool else None, bad_auth_ids, deadline, clock
+                ):
+                    raise
+                last_error = exc
+                continue
             secrets = _entry_secrets(entry, attempt_kwargs, url=url, headers=headers)
             if cancel_check is not None:
                 cancel_check()
@@ -1182,7 +1237,14 @@ def _open_stream_attempt(
     stream_kwargs = dict(kwargs)
     if remaining is not None:
         stream_kwargs["_dsa_auth_timeout"] = remaining
-    url, headers, payload, prepared_timeout = prepare_request_fn(entry, messages, True, stream_kwargs)
+    try:
+        url, headers, payload, prepared_timeout = prepare_request_fn(entry, messages, True, stream_kwargs)
+    except NativeAPIError as exc:
+        if not _record_azure_preparation_failure(
+            entry, exc, pool if using_pool else None, bad_auth_ids, deadline, clock
+        ):
+            raise
+        return None, exc
     secrets = _entry_secrets(entry, stream_kwargs, url=url, headers=headers)
     if cancel_check is not None:
         cancel_check()

@@ -23,15 +23,97 @@ A股自选股智能分析系统 - 主调度程序
 """
 from __future__ import annotations
 
-import json
-import multiprocessing
 import os
 from pathlib import Path
+
+if os.getenv("DSA_SQLITE_BACKUP_HELPER") == "1":
+    import sqlite3
+    import sys
+
+    _src_path = os.getenv("DSA_SQLITE_BACKUP_SRC", "")
+    _dst_path = os.getenv("DSA_SQLITE_BACKUP_DST", "")
+    _read_only = os.getenv("DSA_SQLITE_BACKUP_READONLY") == "1"
+    if not _src_path or not _dst_path:
+        print(
+            "DSA_SQLITE_BACKUP_ERROR: missing DSA_SQLITE_BACKUP_SRC or DSA_SQLITE_BACKUP_DST",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+
+    _src = None
+    _dst = None
+    try:
+        if _read_only:
+            _src_uri = f"{Path(os.path.abspath(_src_path)).as_uri()}?mode=ro"
+            _src = sqlite3.connect(_src_uri, uri=True, timeout=5.0)
+        else:
+            _src = sqlite3.connect(_src_path, timeout=5.0)
+        _dst = sqlite3.connect(_dst_path, timeout=5.0)
+        _src.backup(_dst)
+        _dst.commit()
+        _row = _dst.execute("PRAGMA integrity_check").fetchone()
+        if not _row or _row[0] != "ok":
+            raise RuntimeError(f"integrity_check failed: {_row}")
+    except Exception as _exc:
+        print(f"DSA_SQLITE_BACKUP_ERROR: {_exc}", file=sys.stderr)
+        sys.exit(1)
+    finally:
+        if _dst is not None:
+            _dst.close()
+        if _src is not None:
+            _src.close()
+    sys.exit(0)
+
+if os.getenv("DSA_SQLITE_EMPTY_CHECK_HELPER") == "1":
+    import sqlite3
+    import sys
+
+    _check_path = os.getenv("DSA_SQLITE_CHECK_DB", "")
+    if not _check_path:
+        print("DSA_SQLITE_EMPTY_CHECK_ERROR: missing DSA_SQLITE_CHECK_DB", file=sys.stderr)
+        sys.exit(2)
+
+    _conn = None
+    try:
+        _check_uri = f"{Path(os.path.abspath(_check_path)).as_uri()}?mode=ro"
+        _conn = sqlite3.connect(_check_uri, uri=True, timeout=5.0)
+        _qc = _conn.execute("PRAGMA quick_check").fetchone()
+        if not _qc or _qc[0] != "ok":
+            raise RuntimeError(f"quick_check failed: {_qc}")
+        _tables = [
+            row[0]
+            for row in _conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            ).fetchall()
+            if isinstance(row[0], str)
+        ]
+        _has_rows = False
+        for _tbl in _tables:
+            _escaped = _tbl.replace('"', '""')
+            if _conn.execute(f'SELECT 1 FROM "{_escaped}" LIMIT 1').fetchone() is not None:
+                _has_rows = True
+                break
+        if _has_rows:
+            print("DSA_SQLITE_EMPTY_CHECK_OK:non_empty")
+            sys.exit(10)
+        print("DSA_SQLITE_EMPTY_CHECK_OK:empty")
+    except Exception as _exc:
+        print(f"DSA_SQLITE_EMPTY_CHECK_ERROR: {_exc}", file=sys.stderr)
+        sys.exit(1)
+    finally:
+        if _conn is not None:
+            _conn.close()
+    sys.exit(0)
+
+import json
+import multiprocessing
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 from dotenv import dotenv_values
 from src.config import setup_env
+from src.core.desktop_runtime import capture_desktop_runtime_auth
 
+capture_desktop_runtime_auth()
 _INITIAL_PROCESS_ENV = dict(os.environ)
 setup_env()
 
@@ -90,7 +172,7 @@ from datetime import date, datetime, timezone, timedelta
 from src.webui_frontend import prepare_webui_frontend_assets
 from src.config import get_config, Config
 from src.logging_config import setup_logging
-from src.brokers.futu.portfolio import FutuPortfolioError
+from src.brokers.errors import BrokerPortfolioError
 from src.core.analysis_run_marker import (
     record_analysis_run_marker,
     should_skip_startup_immediate_run,
@@ -317,6 +399,7 @@ def parse_arguments(argv: Optional[List[str]] = None) -> argparse.Namespace:
   python main.py --stocks 600519,000001  # 指定分析特定股票
   python main.py --stocks sh000016,000300.CSI,930955.CSI  # 指定分析已登记指数（sh/sz 前缀或 .CSI alias）
   python main.py --portfolio futu   # 使用 Futu 真实正股持仓（覆盖 --stocks）
+  python main.py --portfolio ibkr   # 使用 IBKR Flex 查询中的真实正股持仓（覆盖 --stocks）
   python main.py --no-notify        # 不发送推送通知
   python main.py --check-notify     # 检查通知配置，不发送通知
   python main.py --single-notify    # 启用单股推送模式（每分析完一只立即推送）
@@ -347,8 +430,8 @@ def parse_arguments(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         '--portfolio',
         type=str.lower,
-        choices=('futu',),
-        help='使用券商真实持仓作为股票列表；当前支持 futu，并覆盖 --stocks/STOCK_LIST'
+        choices=('futu', 'ibkr'),
+        help='使用券商真实持仓作为股票列表；当前支持 futu、ibkr，并覆盖 --stocks/STOCK_LIST'
     )
 
     parser.add_argument(
@@ -687,18 +770,28 @@ def _resolve_portfolio_stock_codes(args: argparse.Namespace) -> Optional[List[st
     portfolio = str(getattr(args, "portfolio", "") or "").strip().lower()
     if not portfolio:
         return None
-    if portfolio != "futu":  # argparse prevents this for CLI callers; keep API callers safe.
+    if portfolio == "futu":
+        from src.brokers.futu.portfolio import load_futu_stock_codes as load_stock_codes
+    elif portfolio == "ibkr":
+        from src.brokers.ibkr.portfolio import load_ibkr_stock_codes as load_stock_codes
+    else:  # argparse prevents this for CLI callers; keep API callers safe.
         raise ValueError(f"不支持的 portfolio: {portfolio}")
-
-    from src.brokers.futu.portfolio import load_futu_stock_codes
 
     stock_codes = [
         canonical_stock_code(code)
-        for code in load_futu_stock_codes()
+        for code in load_stock_codes()
         if (code or "").strip()
     ]
-    logger.info("portfolio=futu overrode stocks/STOCK_LIST, using %d real equity position(s)", len(stock_codes))
+    logger.info("portfolio=%s overrode stocks/STOCK_LIST, using %d real equity position(s)", portfolio, len(stock_codes))
     return stock_codes
+
+
+_PORTFOLIO_DISPLAY_NAMES = {"futu": "Futu", "ibkr": "IBKR"}
+
+
+def _portfolio_display_name(args: argparse.Namespace) -> str:
+    portfolio = str(getattr(args, "portfolio", "") or "").strip().lower()
+    return _PORTFOLIO_DISPLAY_NAMES.get(portfolio, portfolio or "券商")
 
 
 def _resolve_gate_expected_stock_codes(
@@ -835,11 +928,82 @@ def _prime_daily_market_context(
     ):
         return ("", "") if return_full_report else ""
 
+    try:
+        setattr(pipeline, "_last_primed_market_context", context)
+    except Exception:
+        pass
+
     summary = str(getattr(context, "summary", ""))
     full_report = str(getattr(context, "full_report", "") or "")
     if return_full_report:
         return summary, full_report
     return summary
+
+
+def _notifier_send_supports_viewmodel(notifier: Any) -> bool:
+    try:
+        import inspect as _inspect
+
+        param = _inspect.signature(notifier.send).parameters.get("viewmodel")
+    except (AttributeError, TypeError, ValueError):
+        return False
+    return param is not None and param.kind in (
+        _inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        _inspect.Parameter.KEYWORD_ONLY,
+    )
+
+
+def _resolve_market_review_viewmodel(
+    config: Config,
+    *,
+    pipeline: Any,
+    review_result: Any,
+    market_report: str,
+    region: str = "",
+    target_date: Optional[date] = None,
+) -> Optional[Any]:
+    """Recover or build a structured ``MarketReviewViewModel`` for standalone/merged pushes."""
+    if not str(market_report or "").strip():
+        return None
+
+    from dataclasses import replace as _replace
+    from src.core.market_review import build_market_review_viewmodel_from_context
+    from src.services.daily_market_context import DailyMarketContext, DailyMarketContextService
+    from src.services.report_viewmodel import MarketReviewViewModel
+
+    report_lang = getattr(config, "report_language", "zh")
+
+    direct_vm = getattr(review_result, "viewmodel", None)
+    if isinstance(direct_vm, MarketReviewViewModel):
+        return direct_vm
+
+    notifier = getattr(pipeline, "notifier", None)
+    stashed_vm = getattr(notifier, "_last_market_review_viewmodel", None)
+    if isinstance(stashed_vm, MarketReviewViewModel):
+        if stashed_vm.summary_markdown != market_report:
+            return _replace(stashed_vm, summary_markdown=market_report, markdown_fallback=market_report)
+        return stashed_vm
+
+    ctx = getattr(pipeline, "_last_primed_market_context", None)
+    if not isinstance(ctx, DailyMarketContext):
+        svc = getattr(pipeline, "_daily_market_context_service", None)
+        if isinstance(svc, DailyMarketContextService):
+            norm_region = str(region or "cn").strip().lower()
+            for cached_ctx in reversed(list(getattr(svc, "_cache", {}).values())):
+                if isinstance(cached_ctx, DailyMarketContext) and cached_ctx.region == norm_region:
+                    ctx = cached_ctx
+                    break
+    if isinstance(ctx, DailyMarketContext):
+        return ctx.resolve_viewmodel(
+            report_markdown=market_report,
+            report_language=report_lang,
+        )
+
+    return build_market_review_viewmodel_from_context(
+        report_markdown=market_report,
+        report_language=report_lang,
+        report_date=target_date.isoformat() if isinstance(target_date, date) else None,
+    )
 
 
 def _can_reuse_market_context_for_review(summary: str, region: str) -> bool:
@@ -984,7 +1148,7 @@ def run_full_analysis(
     """
     执行完整的分析流程（个股 + 大盘复盘）
 
-    这是定时任务调用的主函数。Futu 持仓解析失败始终传播给调用方；
+    这是定时任务调用的主函数。券商（Futu / IBKR）持仓解析失败始终传播给调用方；
     ``raise_errors`` 只控制持仓解析成功后的分析流程异常语义。
     ``analysis_targets`` 与 ``stock_codes`` 对齐，携带结构化分析目标
     （指数目标用于推导 market=cn 与能力矩阵）。
@@ -1004,10 +1168,12 @@ def run_full_analysis(
         getattr(config, 'market_review_enabled', False)
         and not getattr(args, 'no_market_review', False)
     )
+    broker_name = _portfolio_display_name(args)
     if portfolio_is_empty and not market_review_requested:
         logger.info(
-            "No eligible Futu positions in live account, "
-            "skipping stock analysis and market review for this run."
+            "No eligible %s positions in live account, "
+            "skipping stock analysis and market review for this run.",
+            broker_name,
         )
         _run_auto_backtest(config)
         return True
@@ -1057,8 +1223,9 @@ def run_full_analysis(
         if should_skip:
             if portfolio_is_empty:
                 logger.info(
-                    "No eligible Futu positions in live account; "
-                    "no stock analysis or market review needed, skipping run."
+                    "No eligible %s positions in live account; "
+                    "no stock analysis or market review needed, skipping run.",
+                    broker_name,
                 )
             else:
                 logger.info(
@@ -1177,9 +1344,9 @@ def run_full_analysis(
         # 1. 运行个股分析
         if skip_futu_stock_analysis:
             if portfolio_is_empty:
-                logger.info("No eligible Futu positions in live account, skipping stock analysis.")
+                logger.info("No eligible %s positions in live account, skipping stock analysis.", broker_name)
             else:
-                logger.info("No Futu positions left to analyze after trading-day filter, skipping stock analysis.")
+                logger.info("No %s positions left to analyze after trading-day filter, skipping stock analysis.", broker_name)
             results = []
         else:
             results = pipeline.run(
@@ -1211,6 +1378,7 @@ def run_full_analysis(
         analysis_delay = getattr(config, 'analysis_delay', 0)
 
         # 2. 运行大盘复盘（如果启用且不是仅个股模式）
+        review_result = None
         market_review_skipped_by_lock = False
         if should_run_market_review:
             schedule_mode = bool(
@@ -1251,10 +1419,31 @@ def run_full_analysis(
                     and not args.no_notify
                     and pipeline.notifier.is_available()
                 ):
+                    reused_market_content = f"# 📈 大盘复盘\n\n{market_report}"
+                    reused_send_kwargs: Dict[str, Any] = {
+                        "email_send_to_all": True,
+                        "route_type": "report",
+                    }
+                    if _notifier_send_supports_viewmodel(pipeline.notifier):
+                        try:
+                            reused_vm = _resolve_market_review_viewmodel(
+                                config,
+                                pipeline=pipeline,
+                                review_result=None,
+                                market_report=reused_market_content,
+                                region=market_review_region,
+                                target_date=daily_market_context_target_date,
+                            )
+                            if reused_vm is not None:
+                                reused_send_kwargs["viewmodel"] = reused_vm
+                        except Exception as vm_exc:
+                            logger.warning(
+                                "Failed to build reused market review ViewModel; falling back to Markdown: %s",
+                                vm_exc,
+                            )
                     if pipeline.notifier.send(
-                        f"# 📈 大盘复盘\n\n{market_report}",
-                        email_send_to_all=True,
-                        route_type="report",
+                        reused_market_content,
+                        **reused_send_kwargs,
                     ):
                         logger.info("Sent market review notification using reused market context")
                     else:
@@ -1357,7 +1546,51 @@ def run_full_analysis(
             if parts:
                 combined_content = "\n\n---\n\n".join(parts)
                 if pipeline.notifier.is_available():
-                    if pipeline.notifier.send(combined_content, email_send_to_all=True, route_type="report"):
+                    merged_send_kwargs: Dict[str, Any] = {
+                        "email_send_to_all": True,
+                        "route_type": "report",
+                    }
+                    supports_vm = _notifier_send_supports_viewmodel(pipeline.notifier)
+                    if supports_vm:
+                        market_review_vm = None
+                        if market_report:
+                            try:
+                                market_review_vm = _resolve_market_review_viewmodel(
+                                    config,
+                                    pipeline=pipeline,
+                                    review_result=review_result,
+                                    market_report=market_report,
+                                    region=market_review_region,
+                                    target_date=daily_market_context_target_date,
+                                )
+                            except Exception as mr_vm_exc:
+                                logger.warning(
+                                    "Failed to resolve market review ViewModel for merged push: %s",
+                                    mr_vm_exc,
+                                )
+                        if results:
+                            # Attach merged ViewModel when market_report is absent or backed by a MarketReviewViewModel.
+                            vm_builder = getattr(pipeline.notifier, "build_report_viewmodel", None)
+                            if callable(vm_builder) and (not market_report or market_review_vm is not None):
+                                try:
+                                    report_type_val = str(getattr(config, "report_type", "simple") or "simple").lower()
+                                    merged_send_kwargs["viewmodel"] = vm_builder(
+                                        results,
+                                        summary_only=bool(
+                                            getattr(pipeline.notifier, "_report_summary_only", False)
+                                            or report_type_val == "brief"
+                                        ),
+                                        markdown_fallback=combined_content,
+                                        market_review=market_review_vm,
+                                    )
+                                except Exception as vm_exc:
+                                    logger.warning(
+                                        "Failed to build merged report ViewModel; falling back to Markdown: %s",
+                                        vm_exc,
+                                    )
+                        elif market_review_vm is not None:
+                            merged_send_kwargs["viewmodel"] = market_review_vm
+                    if pipeline.notifier.send(combined_content, **merged_send_kwargs):
                         logger.info("Sent merged notification (stocks + market review)")
                     else:
                         logger.warning("Failed to send merged notification")
@@ -1725,8 +1958,9 @@ def _skips_stock_entry(args: argparse.Namespace, config: Config) -> bool:
 
 def _reload_runtime_config() -> Config:
     """Reload config from the latest persisted `.env` values for scheduled runs."""
+    Config.capture_bootstrap_process_env()
     _reload_env_file_values_preserving_overrides()
-    Config.reset_instance()
+    Config.reset_instance(preserve_bootstrap_process_env=True)
     new_config = get_config()
 
     # Drop the module-level ToolRegistry so the next
@@ -2301,11 +2535,13 @@ def main(argv: Optional[List[str]] = None) -> int:
                 analysis_ok = _run_analysis_with_runtime_scheduler_lock(
                     config, args, stock_codes, analysis_targets
                 )
-            except FutuPortfolioError as exc:
+            except BrokerPortfolioError as exc:
                 if not start_serve:
                     raise
+                broker_label = _portfolio_display_name(args)
                 logger.exception(
-                    "Futu portfolio import failed, Web/API server continues running: %s",
+                    "%s portfolio import failed, Web/API server continues running: %s",
+                    broker_label,
                     exc,
                 )
             else:

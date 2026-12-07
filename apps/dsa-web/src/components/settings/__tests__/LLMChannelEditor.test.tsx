@@ -1111,7 +1111,7 @@ describe('LLMChannelEditor', () => {
 
   it.each([
     ['minimax', /MiniMax 官方/i, 'https://api.minimax.io/v1', 'MiniMax-M3.1-Flash,MiniMax-M3'],
-    ['volcengine', /火山方舟/i, 'https://ark.cn-beijing.volces.com/api/v3', 'doubao-seed-1-6-251015,doubao-seed-1-6-thinking-251015'],
+    ['volcengine', /火山方舟/i, 'https://ark.cn-beijing.volces.com/api/v3', 'doubao-seed-2-1-lite-260915,doubao-seed-2-1-pro-260915'],
   ])('uses %s OpenAI-compatible defaults when adding the official preset', async (preset, buttonName, baseUrl, models) => {
     render(
       <LLMChannelEditor
@@ -3528,5 +3528,99 @@ describe('LLMChannelEditor', () => {
 
     expect(screen.queryByText(/能力检测完成：/i)).not.toBeInTheDocument();
     expect(screen.queryByText('JSON 通过')).not.toBeInTheDocument();
+  });
+
+  it('preserves pre-sanitization runtime model selections when card save fails', async () => {
+    update.mockRejectedValueOnce(new Error('Validation failed on server'));
+
+    render(
+      <LLMChannelEditor
+        items={[
+          { key: 'LLM_CHANNELS', value: 'primary,backup' },
+          { key: 'LLM_PRIMARY_PROTOCOL', value: 'openai' },
+          { key: 'LLM_PRIMARY_BASE_URL', value: 'https://primary.example/v1' },
+          { key: 'LLM_PRIMARY_ENABLED', value: 'true' },
+          { key: 'LLM_PRIMARY_API_KEY', value: 'sk-primary' },
+          { key: 'LLM_PRIMARY_MODELS', value: 'gpt-4o-mini,gpt-4.1-mini' },
+          { key: 'LLM_BACKUP_PROTOCOL', value: 'anthropic' },
+          { key: 'LLM_BACKUP_BASE_URL', value: '' },
+          { key: 'LLM_BACKUP_ENABLED', value: 'true' },
+          { key: 'LLM_BACKUP_API_KEY', value: 'sk-backup' },
+          { key: 'LLM_BACKUP_MODELS', value: 'claude-sonnet-4' },
+          { key: 'LITELLM_MODEL', value: 'openai/gpt-4o-mini' },
+          { key: 'LITELLM_FALLBACK_MODELS', value: 'openai/gpt-4.1-mini' },
+          { key: 'AGENT_LITELLM_MODEL', value: '' },
+          { key: 'VISION_MODEL', value: '' },
+        ]}
+        configVersion="v1"
+        maskToken="******"
+        onSaved={() => {}}
+      />,
+    );
+
+    const checkboxes = screen.getAllByRole('checkbox');
+    // First checkbox enables/disables the primary channel.
+    fireEvent.click(checkboxes[0]);
+    fireEvent.click(screen.getByRole('button', { name: '保存 AI 配置' }));
+
+    await waitFor(() => expect(update).toHaveBeenCalledTimes(1));
+
+    // Re-enable primary channel after save failure: original runtime selections must still be intact.
+    fireEvent.click(screen.getAllByRole('checkbox')[0]);
+    await waitFor(() => {
+      expect(screen.getByLabelText('主模型')).toHaveValue('openai/gpt-4o-mini');
+    });
+    const fallbackCheckbox = screen.getByLabelText('openai/gpt-4.1-mini') as HTMLInputElement;
+    expect(fallbackCheckbox.checked).toBe(true);
+  });
+
+  it('expands and displays server validation issues passed from unified SettingsPage save', async () => {
+    const { rerender } = render(
+      <LLMChannelEditor
+        items={[
+          { key: 'LLM_CHANNELS', value: 'primary' },
+          { key: 'LLM_PRIMARY_PROTOCOL', value: 'openai' },
+          { key: 'LLM_PRIMARY_BASE_URL', value: 'https://primary.example/v1' },
+          { key: 'LLM_PRIMARY_ENABLED', value: 'true' },
+          { key: 'LLM_PRIMARY_API_KEY', value: 'sk-primary' },
+          { key: 'LLM_PRIMARY_MODELS', value: 'gpt-4o-mini' },
+        ]}
+        configVersion="v1"
+        maskToken="******"
+        onSaved={() => {}}
+        externalValidationIssues={[]}
+      />,
+    );
+
+    // Collapse the editor first.
+    fireEvent.click(screen.getByRole('button', { name: /AI 模型配置/i }));
+    expect(screen.queryByRole('button', { name: '保存 AI 配置' })).not.toBeInTheDocument();
+
+    rerender(
+      <LLMChannelEditor
+        items={[
+          { key: 'LLM_CHANNELS', value: 'primary' },
+          { key: 'LLM_PRIMARY_PROTOCOL', value: 'openai' },
+          { key: 'LLM_PRIMARY_BASE_URL', value: 'https://primary.example/v1' },
+          { key: 'LLM_PRIMARY_ENABLED', value: 'true' },
+          { key: 'LLM_PRIMARY_API_KEY', value: 'sk-primary' },
+          { key: 'LLM_PRIMARY_MODELS', value: 'gpt-4o-mini' },
+        ]}
+        configVersion="v1"
+        maskToken="******"
+        onSaved={() => {}}
+        externalValidationIssues={[
+          {
+            key: 'LLM_CHANNELS',
+            code: 'duplicate_channel_name',
+            message: "LLM channel 'primary' is declared more than once",
+            severity: 'error',
+          },
+        ]}
+      />,
+    );
+
+    expect(await screen.findByText('服务端渠道配置校验未通过')).toBeInTheDocument();
+    expect(screen.getByText(/LLM_CHANNELS: LLM channel 'primary' is declared more than once/)).toBeInTheDocument();
   });
 });

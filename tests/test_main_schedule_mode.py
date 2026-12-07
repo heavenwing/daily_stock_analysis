@@ -1532,7 +1532,8 @@ class MainScheduleModeTestCase(unittest.TestCase):
         run_with_lock.assert_called_once_with(config, args, None, None)
         start_bots.assert_called_once_with(config)
         exception_log.assert_any_call(
-            "Futu portfolio import failed, Web/API server continues running: %s",
+            "%s portfolio import failed, Web/API server continues running: %s",
+            "Futu",
             error,
         )
 
@@ -1735,7 +1736,10 @@ class MainScheduleModeTestCase(unittest.TestCase):
         def fake_reload_env() -> None:
             call_order.append("reload_env")
 
-        def fake_reset_instance() -> None:
+        reset_kwargs = []
+
+        def fake_reset_instance(*, preserve_bootstrap_process_env: bool = False) -> None:
+            reset_kwargs.append(preserve_bootstrap_process_env)
             call_order.append("reset_instance")
 
         def fake_get_config():
@@ -1756,6 +1760,7 @@ class MainScheduleModeTestCase(unittest.TestCase):
 
         self.assertIs(reloaded_config, runtime_config)
         self.assertEqual(call_order, ["reload_env", "reset_instance", "get_config"])
+        self.assertEqual(reset_kwargs, [True])
 
     def test_schedule_time_provider_propagates_config_read_failures(self) -> None:
         with patch.object(

@@ -504,7 +504,7 @@ def _resolve_position_analysis_context(
     account_id: Optional[int],
     cost_method: str = "fifo",
 ) -> dict:
-    target = service._normalize_symbol_for_position(symbol)
+    target = service._normalize_symbol_for_position(symbol, strict=True)
     if not target:
         raise ValueError("symbol must not be empty")
 

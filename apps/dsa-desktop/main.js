@@ -2,7 +2,10 @@ const { app, BrowserWindow, clipboard, dialog, ipcMain, shell, nativeTheme } = r
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
-const { spawn } = require('child_process');
+const crypto = require('crypto');
+const { fileURLToPath } = require('url');
+const childProcess = require('child_process');
+const { spawn } = childProcess;
 const net = require('net');
 const http = require('http');
 const https = require('https');
@@ -25,6 +28,10 @@ let electronAutoUpdaterConfigured = false;
 let electronUpdateCheckInFlight = false;
 let desktopUpdateCheckInFlight = false;
 let desktopBackendOrigin = '';
+let desktopSessionToken = '';
+let isQuittingAfterBackendStop = false;
+let quitBackendStopInFlight = false;
+const guardedDesktopSessions = new WeakSet();
 
 const STARTUP_STAGE = {
   INITIALIZING: 'initializing',
@@ -48,8 +55,17 @@ const RELEASES_PAGE_URL = `https://github.com/${GITHUB_OWNER}/${GITHUB_REPO}/rel
 const LATEST_RELEASE_API_URL = `https://api.github.com/repos/${GITHUB_OWNER}/${GITHUB_REPO}/releases/latest`;
 const DEFAULT_REQUEST_TIMEOUT_MS = 5000;
 const DESKTOP_UPDATE_BACKUP_DIR = '.dsa-desktop-update-backup';
+const DESKTOP_UPDATE_BACKUP_STAGING_PREFIX = `${DESKTOP_UPDATE_BACKUP_DIR}.staging-`;
 const DESKTOP_UPDATE_BACKUP_MANIFEST_FILE = 'runtime-state.json';
 const DESKTOP_BACKEND_DEFAULT_HOST = '127.0.0.1';
+const DESKTOP_SESSION_COOKIE_NAME = 'dsa_desktop_session';
+const DESKTOP_SESSION_ENV_VAR = 'DSA_DESKTOP_SESSION_TOKEN';
+const DESKTOP_HEALTH_CHALLENGE_HEADER = 'X-DSA-Desktop-Challenge';
+const DESKTOP_HEALTH_PROOF_HEADER = 'x-dsa-desktop-health-proof';
+const DESKTOP_HEALTH_PROOF_PREFIX = 'dsa-desktop-health-v1:';
+const ALLOWED_EXTERNAL_PROTOCOLS = Object.freeze(new Set(['http:', 'https:']));
+const DESKTOP_QUIT_STOP_TIMEOUT_MS = 5000;
+const DESKTOP_QUIT_SIGKILL_AFTER_MS = 2000;
 const DESKTOP_SHARE_IMAGE_WIDTH = 1080;
 const DESKTOP_SHARE_IMAGE_INITIAL_HEIGHT = 720;
 const DESKTOP_SHARE_IMAGE_MAX_HEIGHT = 20000;
@@ -72,6 +88,7 @@ const DESKTOP_UPDATE_RUNTIME_RELATIVE_FILES = Object.freeze([
   path.join('data', 'stock_analysis.db'),
   path.join('data', 'stock_analysis.db-wal'),
   path.join('data', 'stock_analysis.db-shm'),
+  path.join('data', 'stock_analysis.db-journal'),
   path.join('data', 'screening', 'hotspots.json'),
   path.join('data', 'screening', 'hotspot.history.jsonl'),
   path.join('data', 'screening', 'hotspot_details'),
@@ -80,6 +97,27 @@ const DESKTOP_UPDATE_RUNTIME_RELATIVE_FILES = Object.freeze([
   path.join('data', 'screening', 'industry_provider_cache'),
   path.join('logs', 'desktop.log'),
 ]);
+const SQLITE_MAIN_DB_RELATIVE_PATH = path.join('data', 'stock_analysis.db');
+const SQLITE_MAIN_DB_CANONICAL_PATH = 'data/stock_analysis.db';
+const SQLITE_SIDECAR_SUFFIXES = Object.freeze(['-wal', '-shm', '-journal']);
+const SQLITE_DB_FAMILY_RELATIVE_PATHS = Object.freeze([
+  SQLITE_MAIN_DB_RELATIVE_PATH,
+  ...SQLITE_SIDECAR_SUFFIXES.map((suffix) => `${SQLITE_MAIN_DB_RELATIVE_PATH}${suffix}`),
+]);
+const SQLITE_DB_FAMILY_CANONICAL_SET = new Set([
+  SQLITE_MAIN_DB_CANONICAL_PATH,
+  ...SQLITE_SIDECAR_SUFFIXES.map((suffix) => `${SQLITE_MAIN_DB_CANONICAL_PATH}${suffix}`),
+]);
+const SQLITE_DB_FAMILY_SET = new Set(SQLITE_DB_FAMILY_RELATIVE_PATHS);
+const SQLITE_BACKUP_TIMEOUT_MS = 30000;
+
+function toCanonicalRelativePath(relativePath) {
+  return String(relativePath || '').trim().replace(/\\/g, '/');
+}
+
+function isSqliteDbFamilyRelativePath(relativePath) {
+  return SQLITE_DB_FAMILY_CANONICAL_SET.has(toCanonicalRelativePath(relativePath));
+}
 
 const UPDATE_STATUS = Object.freeze({
   IDLE: 'idle',
@@ -451,32 +489,94 @@ function resolveRuntimeFileEntries(baseDir = resolveAppDir()) {
 }
 
 function readUpdateBackupManifest() {
+  const backupRoot = resolveUpdateBackupRoot();
   const manifestPath = resolveUpdateBackupManifestPath();
-  if (!fs.existsSync(manifestPath)) {
-    return null;
-  }
+  const hasManifest = pathExistsOrSymlinkSync(manifestPath);
+  const hasBackupRoot = pathExistsOrSymlinkSync(backupRoot);
 
-  try {
-    const manifestText = fs.readFileSync(manifestPath, 'utf-8');
-    const manifest = JSON.parse(manifestText);
-    if (!manifest || typeof manifest !== 'object') {
+  if (!hasManifest) {
+    if (!hasBackupRoot) {
       return null;
     }
-    return manifest;
-  } catch (_error) {
-    return null;
+    const entries = fs.readdirSync(backupRoot);
+    if (!entries.length) {
+      return null;
+    }
+    throw new Error(
+      `Pending update backup directory exists at ${backupRoot} without ${DESKTOP_UPDATE_BACKUP_MANIFEST_FILE}`
+    );
   }
+
+  let manifestText = '';
+  try {
+    manifestText = fs.readFileSync(manifestPath, 'utf-8');
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    throw new Error(`Failed to read update backup manifest at ${manifestPath}: ${message}`);
+  }
+
+  let manifest = null;
+  try {
+    manifest = JSON.parse(manifestText);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    throw new Error(`Malformed update backup manifest at ${manifestPath}: ${message}`);
+  }
+
+  if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)) {
+    throw new Error(`Invalid update backup manifest structure at ${manifestPath}`);
+  }
+  return manifest;
 }
 
-function writeUpdateBackupManifest(manifest) {
-  ensureDirectory(resolveUpdateBackupRoot());
-  fs.writeFileSync(resolveUpdateBackupManifestPath(), JSON.stringify(manifest, null, 2), 'utf-8');
+function writeUpdateBackupManifest(manifest, targetDir = resolveUpdateBackupRoot()) {
+  ensureDirectory(targetDir);
+  const manifestPath = path.join(targetDir, DESKTOP_UPDATE_BACKUP_MANIFEST_FILE);
+  const tmpManifestPath = `${manifestPath}.tmp.${process.pid}.${Date.now()}`;
+  fs.writeFileSync(tmpManifestPath, JSON.stringify(manifest, null, 2), 'utf-8');
+  fs.renameSync(tmpManifestPath, manifestPath);
+}
+
+function cleanupUpdateBackupStagingDirs() {
+  try {
+    const userDataDir = app.getPath('userData');
+    if (!fs.existsSync(userDataDir)) {
+      return;
+    }
+    fs.readdirSync(userDataDir, { withFileTypes: true }).forEach((entry) => {
+      if (!entry.name.startsWith(DESKTOP_UPDATE_BACKUP_STAGING_PREFIX)) {
+        return;
+      }
+      try {
+        fs.rmSync(path.join(userDataDir, entry.name), { recursive: true, force: true });
+      } catch (_entryErr) {
+      }
+    });
+  } catch (_error) {
+  }
 }
 
 function cleanupUpdateBackupRoot() {
   try {
     fs.rmSync(resolveUpdateBackupRoot(), { recursive: true, force: true });
   } catch (_error) {
+  }
+  cleanupUpdateBackupStagingDirs();
+}
+
+function retireRestoredUpdateBackup(backupRoot) {
+  // Removing an active backup in place can fail (e.g. a locked child file).
+  // First make the snapshot undiscoverable by restore, in one same-volume rename.
+  // Leftovers under the staging prefix are only eligible for cleanup, never replay.
+  const retiredRoot = fs.mkdtempSync(path.join(path.dirname(backupRoot), DESKTOP_UPDATE_BACKUP_STAGING_PREFIX));
+  try {
+    fs.renameSync(backupRoot, path.join(retiredRoot, 'retired'));
+  } finally {
+    try {
+      fs.rmSync(retiredRoot, { recursive: true, force: true });
+    } catch (error) {
+      logLine(`[update] deferred cleanup of retired runtime backup at ${retiredRoot}: ${error.message}`);
+    }
   }
 }
 
@@ -507,6 +607,68 @@ function copyRuntimeStatePathSync(source, target) {
   fs.copyFileSync(source, target);
 }
 
+function isSqliteDatabaseFileSync(filePath) {
+  let fd = null;
+  try {
+    const stat = fs.lstatSync(filePath);
+    if (stat.isSymbolicLink() || !stat.isFile() || stat.size < 16) {
+      return false;
+    }
+    const header = Buffer.alloc(16);
+    fd = fs.openSync(filePath, 'r');
+    const bytesRead = fs.readSync(fd, header, 0, 16, 0);
+    return bytesRead === 16 && header.toString('utf-8') === 'SQLite format 3\0';
+  } catch (_error) {
+    return false;
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch (_error) {
+      }
+    }
+  }
+}
+
+function inspectPathKindSync(targetPath) {
+  try {
+    const stat = fs.lstatSync(targetPath);
+    if (stat.isSymbolicLink()) {
+      return 'symlink';
+    }
+    if (stat.isFile()) {
+      return 'file';
+    }
+    if (stat.isDirectory()) {
+      return 'directory';
+    }
+    return 'other';
+  } catch (error) {
+    if (error && error.code === 'ENOENT') {
+      return 'missing';
+    }
+    throw error;
+  }
+}
+
+function snapshotSqliteFamilySignatureSync(dbPath) {
+  const parts = [];
+  for (const suffix of ['', '-wal', '-journal']) {
+    const filePath = `${dbPath}${suffix}`;
+    try {
+      const stat = fs.lstatSync(filePath);
+      parts.push(`${stat.ino}:${stat.size}:${stat.mtimeMs}`);
+    } catch (error) {
+      if (error && error.code === 'ENOENT') {
+        parts.push('MISSING');
+      } else {
+        throw error;
+      }
+    }
+  }
+  return parts.join('|');
+}
+
 function backupPackagedRuntimeState() {
   if (!isWindowsNsisInstalledApp()) {
     return;
@@ -514,27 +676,84 @@ function backupPackagedRuntimeState() {
 
   const runtimeEntries = resolveRuntimeFileEntries();
   const backedUpFiles = [];
+  const backupRoot = resolveUpdateBackupRoot();
+  const userDataDir = path.dirname(backupRoot);
 
-  cleanupUpdateBackupRoot();
-  ensureDirectory(resolveUpdateBackupRoot());
+  // Stage all runtime backup files and runtime-state.json inside an unpublished
+  // sibling staging directory, then atomically publish backupRoot via rename so an
+  // interruption before manifest publication never leaves a manifest-less backupRoot
+  // that blocks restarting the still-installed previous version (OR-COR-ea1b8457).
+  ensureDirectory(userDataDir);
+  cleanupUpdateBackupStagingDirs();
+  const stagingRoot = fs.mkdtempSync(path.join(userDataDir, DESKTOP_UPDATE_BACKUP_STAGING_PREFIX));
 
-  runtimeEntries.forEach(({ relativePath, absolutePath, backupPath }) => {
-    if (!fs.existsSync(absolutePath)) {
+  try {
+    const mainDbEntry = runtimeEntries.find((entry) => entry.relativePath === SQLITE_MAIN_DB_RELATIVE_PATH);
+    if (mainDbEntry) {
+      const mainDbKind = inspectPathKindSync(mainDbEntry.absolutePath);
+      const hasSidecar = SQLITE_SIDECAR_SUFFIXES.some((suffix) =>
+        pathExistsOrSymlinkSync(`${mainDbEntry.absolutePath}${suffix}`)
+      );
+
+      if (mainDbKind === 'missing') {
+        if (hasSidecar) {
+          throw new Error(
+            `Incomplete SQLite database family in ${path.dirname(mainDbEntry.absolutePath)}: sidecar file(s) exist without ${SQLITE_MAIN_DB_RELATIVE_PATH}`
+          );
+        }
+      } else if (mainDbKind !== 'file') {
+        throw new Error(
+          `Unsupported SQLite database path (${mainDbKind}) at ${mainDbEntry.absolutePath}`
+        );
+      } else {
+        // Always use SQLite Online Backup API + integrity_check so WAL/hot-journal commits
+        // are merged cleanly and corrupt headers are never silently copied as valid backups.
+        const stagedDbBackupPath = path.join(stagingRoot, SQLITE_MAIN_DB_RELATIVE_PATH);
+        backupSqliteDatabaseSync(mainDbEntry.absolutePath, stagedDbBackupPath, {
+          allowOverwrite: true,
+        });
+        backedUpFiles.push(SQLITE_MAIN_DB_RELATIVE_PATH);
+      }
+    }
+
+    runtimeEntries.forEach(({ relativePath, absolutePath }) => {
+      if (SQLITE_DB_FAMILY_SET.has(relativePath)) {
+        return;
+      }
+      if (!fs.existsSync(absolutePath)) {
+        return;
+      }
+      copyRuntimeStatePathSync(absolutePath, path.join(stagingRoot, relativePath));
+      backedUpFiles.push(relativePath);
+    });
+
+    if (!backedUpFiles.length) {
+      fs.rmSync(stagingRoot, { recursive: true, force: true });
+      cleanupUpdateBackupRoot();
       return;
     }
-    copyRuntimeStatePathSync(absolutePath, backupPath);
-    backedUpFiles.push(relativePath);
-  });
 
-  if (!backedUpFiles.length) {
-    return;
+    writeUpdateBackupManifest(
+      {
+        backedAt: new Date().toISOString(),
+        appVersion: resolveDesktopVersion(),
+        files: backedUpFiles,
+      },
+      stagingRoot
+    );
+
+    // Replace any previous backupRoot only after stagingRoot is complete with manifest.
+    if (pathExistsOrSymlinkSync(backupRoot)) {
+      fs.rmSync(backupRoot, { recursive: true, force: true });
+    }
+    fs.renameSync(stagingRoot, backupRoot);
+  } catch (error) {
+    try {
+      fs.rmSync(stagingRoot, { recursive: true, force: true });
+    } catch (_cleanupErr) {
+    }
+    throw error;
   }
-
-  writeUpdateBackupManifest({
-    backedAt: new Date().toISOString(),
-    appVersion: resolveDesktopVersion(),
-    files: backedUpFiles,
-  });
 }
 
 function restorePackagedRuntimeStateFromBackup() {
@@ -549,13 +768,26 @@ function restorePackagedRuntimeStateFromBackup() {
     return result;
   }
 
-  const manifest = readUpdateBackupManifest();
-  if (!manifest) {
+  // Discard any unpublished staging directories left behind by an interrupted backup
+  // before manifest publication (the backup never finished and NSIS never started).
+  cleanupUpdateBackupStagingDirs();
+
+  let manifest = null;
+  let backupRoot = null;
+  try {
+    manifest = readUpdateBackupManifest();
+    if (!manifest) {
+      return result;
+    }
+
+    backupRoot = resolveUpdateBackupRoot();
+    result.backupRoot = backupRoot;
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    result.failed.push(`${SQLITE_MAIN_DB_RELATIVE_PATH} (${message})`);
     return result;
   }
 
-  const backupRoot = resolveUpdateBackupRoot();
-  result.backupRoot = backupRoot;
   const backupAppVersion = normalizeVersionString(manifest.appVersion);
   const currentAppVersion = normalizeVersionString(resolveDesktopVersion());
   const versionComparison = backupAppVersion && currentAppVersion
@@ -568,19 +800,186 @@ function restorePackagedRuntimeStateFromBackup() {
   );
   if (isSameAppVersion) {
     const reason = `stale backup target ${backupAppVersion} was discarded because current version did not change`;
-    result.skipped.push(reason);
-    cleanupUpdateBackupRoot();
-    logLine(`[update] discarded runtime restore backup because app version did not change after update attempt: ${currentAppVersion}`);
+    try {
+      retireRestoredUpdateBackup(backupRoot);
+      result.skipped.push(reason);
+      logLine(`[update] discarded runtime restore backup because app version did not change after update attempt: ${currentAppVersion}`);
+    } catch (error) {
+      result.failed.push(`${SQLITE_MAIN_DB_RELATIVE_PATH} (could not retire stale update backup: ${error.message})`);
+    }
     return result;
   }
 
   const appDir = resolveAppDir();
   const runtimeEntries = resolveRuntimeFileEntries(appDir);
+  const hasExplicitManifestFiles = Boolean(manifest && Array.isArray(manifest.files) && manifest.files.length);
   const relativeFiles = normalizeBackupFileList(manifest);
+  const rawDbFamilyManifestFiles = relativeFiles.filter((rel) => isSqliteDbFamilyRelativePath(rel));
+  const dbFamilyManifestFiles = hasExplicitManifestFiles
+    ? rawDbFamilyManifestFiles
+    : rawDbFamilyManifestFiles.filter((rel) => fs.existsSync(path.join(backupRoot, rel)));
+  const otherManifestFiles = relativeFiles.filter((rel) => !isSqliteDbFamilyRelativePath(rel));
   const failedRelativeFiles = [];
 
   try {
-    relativeFiles.forEach((relativePath) => {
+    // Validate, consolidate (via SQLite Online Backup API + integrity_check), and atomically
+    // publish the SQLite DB family while preserving a live-family rollback snapshot so a
+    // locked live WAL can never leave a mismatched new-DB + old-WAL pair.
+    if (dbFamilyManifestFiles.length > 0) {
+      const dbFamilyCanonicalSet = new Set(dbFamilyManifestFiles.map((rel) => toCanonicalRelativePath(rel)));
+      const missingBackupDbFiles = dbFamilyManifestFiles.filter(
+        (rel) => !fs.existsSync(path.join(backupRoot, rel))
+      );
+      if (!dbFamilyCanonicalSet.has(SQLITE_MAIN_DB_CANONICAL_PATH)) {
+        failedRelativeFiles.push(...dbFamilyManifestFiles);
+        result.failed.push(`${SQLITE_MAIN_DB_RELATIVE_PATH} (backup manifest lists SQLite sidecar without main database)`);
+      } else if (missingBackupDbFiles.length > 0) {
+        const missingMsg = `missing backup SQLite file(s): ${missingBackupDbFiles.join(', ')}`;
+        failedRelativeFiles.push(...dbFamilyManifestFiles);
+        result.failed.push(`${SQLITE_MAIN_DB_RELATIVE_PATH} (${missingMsg})`);
+      } else {
+        const mainTargetPath = path.join(appDir, SQLITE_MAIN_DB_RELATIVE_PATH);
+        const targetDataDir = path.dirname(mainTargetPath);
+        let stageDir = null;
+        let rollbackDir = null;
+        const movedLiveFiles = [];
+        let publishedNewMain = false;
+        let rollbackIncomplete = false;
+        const dbFamilyFilesToStage = dbFamilyManifestFiles.slice();
+
+        try {
+          // Compatibility guard (OR-COM-cd2b954b): an older version's partial restore may
+          // have rewritten manifest.files to only list stock_analysis.db while leaving
+          // stock_analysis.db-wal or -journal in backupRoot. Always include physically
+          // present backup sidecars in staging so WAL/journal commits are never discarded.
+          for (const suffix of ['-wal', '-journal']) {
+            const sidecarRel = `${SQLITE_MAIN_DB_RELATIVE_PATH}${suffix}`;
+            const sidecarCanonical = `${SQLITE_MAIN_DB_CANONICAL_PATH}${suffix}`;
+            if (dbFamilyCanonicalSet.has(sidecarCanonical)) {
+              continue;
+            }
+            const sidecarAbs = path.join(backupRoot, sidecarRel);
+            const sidecarKind = inspectPathKindSync(sidecarAbs);
+            if (sidecarKind === 'missing') {
+              continue;
+            }
+            if (sidecarKind !== 'file') {
+              throw new Error(`Unexpected ${sidecarKind} at backup SQLite sidecar path: ${sidecarAbs}`);
+            }
+            dbFamilyFilesToStage.push(sidecarRel);
+          }
+
+          ensureDirectory(targetDataDir);
+          stageDir = fs.mkdtempSync(path.join(targetDataDir, '.dsa-sqlite-restore-stage-'));
+          const stagedMainDbPath = path.join(stageDir, 'stock_analysis.db');
+
+          dbFamilyFilesToStage.forEach((relativePath) => {
+            const canonicalRel = toCanonicalRelativePath(relativePath);
+            // Omit -shm from staging so SQLite rebuilds the WAL index cleanly.
+            if (canonicalRel === `${SQLITE_MAIN_DB_CANONICAL_PATH}-shm`) {
+              return;
+            }
+            const source = path.join(backupRoot, relativePath);
+            const suffix = canonicalRel.slice(SQLITE_MAIN_DB_CANONICAL_PATH.length);
+            const stagedDest = `${stagedMainDbPath}${suffix}`;
+            fs.copyFileSync(source, stagedDest);
+            try {
+              fs.chmodSync(stagedDest, 0o600);
+            } catch (_chmodErr) {
+            }
+          });
+
+          // Always recover and integrity-check the staged backup DB via SQLite Online Backup
+          // API before touching the live target family (a damaged header must never publish).
+          const stagedVerifiedDbPath = path.join(stageDir, 'stock_analysis.verified.db');
+          backupSqliteDatabaseSync(stagedMainDbPath, stagedVerifiedDbPath, {
+            allowOverwrite: true,
+          });
+
+          // Validate every existing live SQLite family path is a regular file BEFORE moving
+          // anything so an unexpected directory or symlink is never moved or deleted.
+          const liveFamilyPaths = [
+            mainTargetPath,
+            ...SQLITE_SIDECAR_SUFFIXES.map((suffix) => `${mainTargetPath}${suffix}`),
+          ];
+          const existingLivePaths = [];
+          liveFamilyPaths.forEach((livePath) => {
+            const liveKind = inspectPathKindSync(livePath);
+            if (liveKind === 'missing') {
+              return;
+            }
+            if (liveKind !== 'file') {
+              throw new Error(`Unexpected ${liveKind} at live SQLite path: ${livePath}`);
+            }
+            existingLivePaths.push(livePath);
+          });
+
+          // Move all existing live SQLite family files into a same-filesystem rollback
+          // directory before publishing the consolidated DB. If any live file (e.g. -wal)
+          // is locked, rollback restores the exact previous live family (or preserves rollbackDir).
+          rollbackDir = fs.mkdtempSync(path.join(targetDataDir, '.dsa-sqlite-live-rollback-'));
+          existingLivePaths.forEach((livePath, idx) => {
+            const rollbackPath = path.join(rollbackDir, `live-${idx}-${path.basename(livePath)}`);
+            fs.renameSync(livePath, rollbackPath);
+            movedLiveFiles.push({ livePath, rollbackPath });
+          });
+
+          fs.renameSync(stagedVerifiedDbPath, mainTargetPath);
+          publishedNewMain = true;
+          result.restored.push(...dbFamilyFilesToStage);
+        } catch (error) {
+          const rollbackErrors = [];
+          if (publishedNewMain) {
+            try {
+              fs.rmSync(mainTargetPath, { force: true });
+            } catch (rmErr) {
+              rollbackIncomplete = true;
+              rollbackErrors.push(rmErr instanceof Error ? rmErr.message : String(rmErr));
+            }
+          }
+          for (let idx = movedLiveFiles.length - 1; idx >= 0; idx -= 1) {
+            const { livePath, rollbackPath } = movedLiveFiles[idx];
+            if (!pathExistsOrSymlinkSync(rollbackPath)) {
+              continue;
+            }
+            if (pathExistsOrSymlinkSync(livePath)) {
+              rollbackIncomplete = true;
+              rollbackErrors.push(`cannot restore ${livePath} because path was recreated`);
+              continue;
+            }
+            try {
+              fs.renameSync(rollbackPath, livePath);
+            } catch (rollbackErr) {
+              rollbackIncomplete = true;
+              rollbackErrors.push(
+                rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr)
+              );
+            }
+          }
+          let message = error instanceof Error ? error.message : String(error);
+          if (rollbackIncomplete && rollbackDir) {
+            message = `${message}; rollback incomplete (${rollbackErrors.join('; ')}); preserved live database copy at ${rollbackDir}`;
+          }
+          failedRelativeFiles.push(...dbFamilyFilesToStage);
+          result.failed.push(`${SQLITE_MAIN_DB_RELATIVE_PATH} (${message})`);
+        } finally {
+          if (stageDir) {
+            try {
+              fs.rmSync(stageDir, { recursive: true, force: true });
+            } catch (_cleanupErr) {
+            }
+          }
+          if (rollbackDir && !rollbackIncomplete) {
+            try {
+              fs.rmSync(rollbackDir, { recursive: true, force: true });
+            } catch (_cleanupErr) {
+            }
+          }
+        }
+      }
+    }
+
+    otherManifestFiles.forEach((relativePath) => {
       try {
         const entry = runtimeEntries.find((candidate) => candidate.relativePath === relativePath);
         const source = path.join(backupRoot, relativePath);
@@ -598,7 +997,12 @@ function restorePackagedRuntimeStateFromBackup() {
     });
   } finally {
     if (!result.failed.length) {
-      cleanupUpdateBackupRoot();
+      try {
+        retireRestoredUpdateBackup(backupRoot);
+      } catch (error) {
+        // Do not admit writes while a later startup could still replay this backup.
+        result.failed.push(`${SQLITE_MAIN_DB_RELATIVE_PATH} (could not retire update backup: ${error.message})`);
+      }
     } else {
       try {
         writeUpdateBackupManifest({
@@ -608,6 +1012,11 @@ function restorePackagedRuntimeStateFromBackup() {
         });
       } catch (error) {
         logLine(`[update] failed to rewrite pending restore manifest: ${error instanceof Error ? error.message : String(error)}`);
+        if (dbFamilyManifestFiles.length > 0) {
+          // The old manifest still permits SQLite replay, even when only a
+          // non-database restore failed. Block writes until a safe retry.
+          result.failed.push(`${SQLITE_MAIN_DB_RELATIVE_PATH} (could not persist restore progress: ${error.message})`);
+        }
       }
     }
   }
@@ -625,6 +1034,395 @@ function restorePackagedRuntimeStateFromBackup() {
   return result;
 }
 
+function pathExistsOrSymlinkSync(targetPath) {
+  try {
+    fs.lstatSync(targetPath);
+    return true;
+  } catch (error) {
+    if (error && error.code === 'ENOENT') {
+      return false;
+    }
+    throw error;
+  }
+}
+
+function resolveExecutableOnPath(binName) {
+  if (path.isAbsolute(binName)) {
+    return binName;
+  }
+  const pathEntries = String(process.env.PATH || '').split(path.delimiter).filter(Boolean);
+  for (const dir of pathEntries) {
+    const candidate = path.join(dir, binName);
+    try {
+      const stat = fs.statSync(candidate);
+      if (stat.isFile()) {
+        return candidate;
+      }
+    } catch (_error) {
+    }
+  }
+  return null;
+}
+
+function isRealMacXcodeCltPythonStub(pyBin, execFileSyncFn) {
+  if (path.sep !== '/' || os.platform() !== 'darwin') {
+    return false;
+  }
+  const resolved = resolveExecutableOnPath(pyBin);
+  if (resolved !== '/usr/bin/python3') {
+    return false;
+  }
+  if (!fs.existsSync('/usr/bin/xcode-select')) {
+    return false;
+  }
+  try {
+    execFileSyncFn('/usr/bin/xcode-select', ['-p'], {
+      stdio: 'pipe',
+      timeout: 5000,
+    });
+    return false;
+  } catch (_error) {
+    return true;
+  }
+}
+
+function isPathReadableAndWritableSync(targetPath) {
+  try {
+    fs.accessSync(targetPath, fs.constants.R_OK | fs.constants.W_OK);
+    return true;
+  } catch (_error) {
+    return false;
+  }
+}
+
+function runBundledBackendSqliteBackupSync(inputDbPath, tmpTargetPath, execFileSyncFn, { readOnly = false } = {}) {
+  let backendPath = null;
+  try {
+    backendPath = resolveBackendPath();
+  } catch (_error) {
+    return false;
+  }
+  if (!backendPath) {
+    return false;
+  }
+  try {
+    const stat = fs.statSync(backendPath);
+    if (!stat.isFile() || stat.size === 0) {
+      return false;
+    }
+  } catch (_error) {
+    return false;
+  }
+
+  const isHostWindows = path.sep === '\\' || process.env.OS === 'Windows_NT';
+  const helperEnv = {
+    ...process.env,
+    DSA_SQLITE_BACKUP_HELPER: '1',
+    DSA_SQLITE_BACKUP_SRC: inputDbPath,
+    DSA_SQLITE_BACKUP_DST: tmpTargetPath,
+    DSA_SQLITE_BACKUP_READONLY: readOnly ? '1' : '0',
+  };
+
+  try {
+    if (isHostWindows && /\.(cmd|bat)$/i.test(backendPath)) {
+      execFileSyncFn(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', backendPath], {
+        env: helperEnv,
+        stdio: 'pipe',
+        timeout: SQLITE_BACKUP_TIMEOUT_MS,
+        windowsHide: true,
+      });
+    } else {
+      execFileSyncFn(backendPath, [], {
+        env: helperEnv,
+        stdio: 'pipe',
+        timeout: SQLITE_BACKUP_TIMEOUT_MS,
+        windowsHide: true,
+      });
+    }
+    return true;
+  } catch (error) {
+    const stderrText = error && error.stderr ? String(error.stderr) : '';
+    if (stderrText.includes('DSA_SQLITE_BACKUP_ERROR:')) {
+      throw new Error(stderrText.trim());
+    }
+    if (
+      error &&
+      ['ENOENT', 'EACCES', 'ENOEXEC', 'EINVAL', 'UNKNOWN'].includes(error.code)
+    ) {
+      return false;
+    }
+    throw error;
+  }
+}
+
+function runSqliteOnlineBackupSync(
+  inputDbPath,
+  tmpTargetDir,
+  tmpFileName,
+  execFileSyncFn,
+  { readOnly = false } = {}
+) {
+  const tmpTargetPath = path.join(tmpTargetDir, tmpFileName);
+
+  // 1) Prefer the bundled frozen backend's built-in SQLite Online Backup helper
+  //    so packaged Windows/macOS apps work on clean machines with no host sqlite3/python.
+  if (runBundledBackendSqliteBackupSync(inputDbPath, tmpTargetPath, execFileSyncFn, { readOnly })) {
+    return;
+  }
+
+  // 2) Host sqlite3 CLI (always available on macOS at /usr/bin/sqlite3).
+  const sqliteCandidates = [];
+  if (path.sep === '/' && os.platform() === 'darwin' && fs.existsSync('/usr/bin/sqlite3')) {
+    sqliteCandidates.push('/usr/bin/sqlite3');
+  }
+  sqliteCandidates.push('sqlite3');
+
+  for (const sqliteBin of sqliteCandidates) {
+    try {
+      const cliArgs = readOnly
+        ? ['-readonly', inputDbPath, '.timeout 5000', `.backup ./${tmpFileName}`]
+        : [inputDbPath, '.timeout 5000', `.backup ./${tmpFileName}`];
+      execFileSyncFn(sqliteBin, cliArgs, {
+        cwd: tmpTargetDir,
+        stdio: 'pipe',
+        timeout: SQLITE_BACKUP_TIMEOUT_MS,
+        windowsHide: true,
+      });
+      const checkOutput = execFileSyncFn(
+        sqliteBin,
+        [tmpTargetPath, 'PRAGMA integrity_check;'],
+        {
+          cwd: tmpTargetDir,
+          encoding: 'utf-8',
+          stdio: 'pipe',
+          timeout: SQLITE_BACKUP_TIMEOUT_MS,
+          windowsHide: true,
+        }
+      );
+      if (String(checkOutput || '').trim() !== 'ok') {
+        throw new Error(`SQLite backup integrity_check failed: ${String(checkOutput || '').trim()}`);
+      }
+      return;
+    } catch (error) {
+      if (error && error.code === 'ENOENT') {
+        continue;
+      }
+      throw error;
+    }
+  }
+
+  // 3) Host Python stdlib sqlite3 fallback (dev / test environments).
+  const isHostWindows = path.sep === '\\' || process.env.OS === 'Windows_NT';
+  const pythonCandidates = isHostWindows
+    ? ['python', 'python3']
+    : ['python3', 'python'];
+  const pyScript = [
+    'import os, sqlite3, sys',
+    'from pathlib import Path',
+    'src_path, dst_path, ro_flag = sys.argv[1], sys.argv[2], sys.argv[3]',
+    'if ro_flag == "1":',
+    '    src_uri = f"{Path(os.path.abspath(src_path)).as_uri()}?mode=ro"',
+    '    src = sqlite3.connect(src_uri, uri=True, timeout=5.0)',
+    'else:',
+    '    src = sqlite3.connect(src_path, timeout=5.0)',
+    'dst = sqlite3.connect(dst_path, timeout=5.0)',
+    'try:',
+    '    src.backup(dst)',
+    '    dst.commit()',
+    '    row = dst.execute("PRAGMA integrity_check").fetchone()',
+    '    if not row or row[0] != "ok":',
+    '        raise RuntimeError(f"integrity_check failed: {row}")',
+    'finally:',
+    '    dst.close()',
+    '    src.close()',
+  ].join('\n');
+
+  for (const pyBin of pythonCandidates) {
+    if (isRealMacXcodeCltPythonStub(pyBin, execFileSyncFn)) {
+      continue;
+    }
+    try {
+      execFileSyncFn(pyBin, ['-c', pyScript, inputDbPath, tmpTargetPath, readOnly ? '1' : '0'], {
+        stdio: 'pipe',
+        timeout: SQLITE_BACKUP_TIMEOUT_MS,
+        windowsHide: true,
+      });
+      return;
+    } catch (error) {
+      if (error && (error.code === 'ENOENT' || (isHostWindows && error.status === 9009))) {
+        continue;
+      }
+      throw error;
+    }
+  }
+
+  throw new Error('No SQLite backup engine available (bundled backend, sqlite3, and python3 unavailable)');
+}
+
+function backupSqliteDatabaseSync(sourceDbPath, targetDbPath, { allowOverwrite = false } = {}) {
+  const execFileSyncFn = childProcess.execFileSync;
+  if (typeof execFileSyncFn !== 'function') {
+    throw new Error('SQLite backup unavailable: child_process.execFileSync is missing');
+  }
+
+  const sourceStat = fs.lstatSync(sourceDbPath);
+  if (sourceStat.isSymbolicLink() || !sourceStat.isFile()) {
+    throw new Error(`unsupported SQLite database source path: ${sourceDbPath}`);
+  }
+
+  for (const suffix of SQLITE_SIDECAR_SUFFIXES) {
+    const sidecarPath = `${sourceDbPath}${suffix}`;
+    if (pathExistsOrSymlinkSync(sidecarPath)) {
+      const sidecarStat = fs.lstatSync(sidecarPath);
+      if (sidecarStat.isSymbolicLink() || !sidecarStat.isFile()) {
+        throw new Error(`unsupported SQLite sidecar path: ${sidecarPath}`);
+      }
+    }
+  }
+
+  const targetDir = path.dirname(targetDbPath);
+  ensureDirectory(targetDir);
+
+  const tmpTargetDir = fs.mkdtempSync(path.join(targetDir, '.dsa-sqlite-migrate-'));
+  try {
+    fs.chmodSync(tmpTargetDir, 0o700);
+  } catch (_error) {
+  }
+  const tmpFileName = 'stock_analysis.db';
+  const tmpTargetPath = path.join(tmpTargetDir, tmpFileName);
+  let stagingDir = null;
+
+  try {
+    const sourceDir = path.dirname(sourceDbPath);
+    let canOpenDirectlyRw = isPathReadableAndWritableSync(sourceDbPath) && isPathReadableAndWritableSync(sourceDir);
+    if (canOpenDirectlyRw) {
+      for (const suffix of ['-wal', '-journal']) {
+        const sidecarPath = `${sourceDbPath}${suffix}`;
+        if (fs.existsSync(sidecarPath) && !isPathReadableAndWritableSync(sidecarPath)) {
+          canOpenDirectlyRw = false;
+          break;
+        }
+      }
+    }
+
+    if (canOpenDirectlyRw) {
+      // Writable source: run SQLite Online Backup API directly under SQLite's lock.
+      runSqliteOnlineBackupSync(sourceDbPath, tmpTargetDir, tmpFileName, execFileSyncFn, {
+        readOnly: false,
+      });
+    } else {
+      // Read-only source: prefer a direct read-only SQLite connection first (real SQLite
+      // lock, zero copy-race window). Only fall back to writable staging when recovery of
+      // a hot rollback journal or read-only WAL requires write access.
+      let directRoSucceeded = false;
+      let directRoError = null;
+      try {
+        runSqliteOnlineBackupSync(sourceDbPath, tmpTargetDir, tmpFileName, execFileSyncFn, {
+          readOnly: true,
+        });
+        directRoSucceeded = true;
+      } catch (error) {
+        directRoError = error;
+      }
+
+      if (!directRoSucceeded) {
+        const hasRecoverySidecar =
+          fs.existsSync(`${sourceDbPath}-journal`) || fs.existsSync(`${sourceDbPath}-wal`);
+        if (!hasRecoverySidecar) {
+          throw directRoError;
+        }
+        for (const suffix of ['', ...SQLITE_SIDECAR_SUFFIXES]) {
+          try {
+            fs.rmSync(`${tmpTargetPath}${suffix}`, { force: true });
+          } catch (_rmErr) {
+          }
+        }
+        stagingDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsa-sqlite-stage-'));
+        const stagedDbPath = path.join(stagingDir, 'stock_analysis.db');
+        const sigBefore = snapshotSqliteFamilySignatureSync(sourceDbPath);
+        fs.copyFileSync(sourceDbPath, stagedDbPath);
+        try {
+          fs.chmodSync(stagedDbPath, 0o600);
+        } catch (_error) {
+        }
+        for (const suffix of ['-wal', '-journal']) {
+          const sidecarPath = `${sourceDbPath}${suffix}`;
+          if (fs.existsSync(sidecarPath)) {
+            const stagedSidecar = `${stagedDbPath}${suffix}`;
+            fs.copyFileSync(sidecarPath, stagedSidecar);
+            try {
+              fs.chmodSync(stagedSidecar, 0o600);
+            } catch (_error) {
+            }
+          }
+        }
+        const sigAfter = snapshotSqliteFamilySignatureSync(sourceDbPath);
+        if (sigBefore !== sigAfter) {
+          throw new Error('SQLite source database changed during read-only recovery staging');
+        }
+        runSqliteOnlineBackupSync(stagedDbPath, tmpTargetDir, tmpFileName, execFileSyncFn, {
+          readOnly: false,
+        });
+      }
+    }
+
+    for (const suffix of SQLITE_SIDECAR_SUFFIXES) {
+      try {
+        fs.rmSync(`${tmpTargetPath}${suffix}`, { force: true });
+      } catch (_error) {
+      }
+    }
+    if (!fs.existsSync(tmpTargetPath)) {
+      throw new Error('SQLite backup completed without producing target database file');
+    }
+
+    if (allowOverwrite) {
+      fs.rmSync(targetDbPath, { force: true });
+      fs.renameSync(tmpTargetPath, targetDbPath);
+    } else {
+      // Atomic no-replace publish: fails with EEXIST if targetDbPath appeared concurrently.
+      fs.linkSync(tmpTargetPath, targetDbPath);
+    }
+  } finally {
+    if (stagingDir) {
+      try {
+        fs.rmSync(stagingDir, { recursive: true, force: true });
+      } catch (_error) {
+      }
+    }
+    try {
+      fs.rmSync(tmpTargetDir, { recursive: true, force: true });
+    } catch (_error) {
+    }
+  }
+}
+
+function getMacDbMigrationFailureMessage(migrationResult) {
+  if (!migrationResult || !Array.isArray(migrationResult.failed) || !migrationResult.failed.length) {
+    return '';
+  }
+  const dbFailure = migrationResult.failed.find((entry) =>
+    String(entry || '').startsWith(SQLITE_MAIN_DB_RELATIVE_PATH)
+  );
+  if (!dbFailure) {
+    return '';
+  }
+  return `Legacy macOS SQLite database migration failed (${dbFailure}); backend startup was blocked to avoid creating an empty database over existing data.`;
+}
+
+function getWindowsDbRestoreFailureMessage(restoreResult) {
+  if (!restoreResult || !Array.isArray(restoreResult.failed) || !restoreResult.failed.length) {
+    return '';
+  }
+  const dbFailure = restoreResult.failed.find((entry) =>
+    String(entry || '').startsWith(SQLITE_MAIN_DB_RELATIVE_PATH)
+  );
+  if (!dbFailure) {
+    return '';
+  }
+  return `Windows SQLite database restore failed after update (${dbFailure}); backend startup was blocked to protect your database backup at ${restoreResult.backupRoot || 'backup directory'}.`;
+}
+
 function migrateMacPackagedRuntimeState() {
   const result = {
     sourceDir: null,
@@ -638,16 +1436,145 @@ function migrateMacPackagedRuntimeState() {
     return result;
   }
 
-  const sourceDir = resolvePackagedExeDir();
-  const targetDir = resolveAppDir();
-  result.sourceDir = sourceDir;
-  result.targetDir = targetDir;
+  let sourceDir = null;
+  let targetDir = null;
+  try {
+    sourceDir = resolvePackagedExeDir();
+    targetDir = resolveAppDir();
+    result.sourceDir = sourceDir;
+    result.targetDir = targetDir;
 
-  if (sourceDir === targetDir || !fs.existsSync(sourceDir)) {
+    if (sourceDir === targetDir) {
+      return result;
+    }
+
+    // Independently inspect target SQLite DB state even when no legacy DB exists,
+    // so orphaned target sidecars, dangling symlinks, or directories always fail closed.
+    const targetMainDbPath = path.join(targetDir, SQLITE_MAIN_DB_RELATIVE_PATH);
+    const targetMainKind = inspectPathKindSync(targetMainDbPath);
+    const targetHasSidecar = SQLITE_SIDECAR_SUFFIXES.some((suffix) =>
+      pathExistsOrSymlinkSync(`${targetMainDbPath}${suffix}`)
+    );
+
+    if (targetMainKind !== 'missing' && targetMainKind !== 'file') {
+      result.failed.push(
+        `${SQLITE_MAIN_DB_RELATIVE_PATH} (target SQLite database path is not a regular file: ${targetMainKind})`
+      );
+      return result;
+    }
+    if (targetMainKind === 'missing' && targetHasSidecar) {
+      result.failed.push(
+        `${SQLITE_MAIN_DB_RELATIVE_PATH} (orphaned target SQLite sidecar file exists without main database)`
+      );
+      return result;
+    }
+
+    // Resolve any pending macOS installer SQLite migration marker persisted before swap
+    // (protects against SIGKILL/power-loss between installer bundle swap and DB publish).
+    const targetDataDir = path.dirname(targetMainDbPath);
+    const pendingMarkerPath = path.join(targetDataDir, '.dsa-sqlite-pending-migration');
+    if (pathExistsOrSymlinkSync(pendingMarkerPath)) {
+      const bundlePath = path.resolve(sourceDir, '..', '..');
+      const installLock = path.join(path.dirname(bundlePath), '.' + path.basename(bundlePath) + '.install.lock');
+      if (pathExistsOrSymlinkSync(installLock)) {
+        throw new Error('macOS installer is handling a pending SQLite migration. Finish or retry the installer first.');
+      }
+
+      const markerKind = inspectPathKindSync(pendingMarkerPath);
+      if (markerKind !== 'file') {
+        throw new Error('Invalid pending macOS migration marker: ' + markerKind);
+      }
+      const pendingRel = fs.readFileSync(pendingMarkerPath, 'utf-8').trimEnd();
+      if (!/^\.dsa-sqlite-migrate\.[^/\r\n]+\/stock_analysis\.db$/.test(pendingRel) || pendingRel.includes('..')) {
+        throw new Error('Malformed pending macOS migration marker at ' + pendingMarkerPath);
+      }
+
+      const pendingStagedDb = path.join(targetDataDir, pendingRel);
+      const pendingStagedDir = path.dirname(pendingStagedDb);
+      if (inspectPathKindSync(pendingStagedDir) !== 'directory' || inspectPathKindSync(pendingStagedDb) !== 'file') {
+        throw new Error('Pending macOS migration snapshot is missing or invalid at ' + pendingStagedDb);
+      }
+      if (pathExistsOrSymlinkSync(path.join(pendingStagedDir, 'pre-migration.db'))) {
+        throw new Error('Retry the macOS installer to finish SQLite recovery at ' + pendingStagedDir);
+      }
+      // Keep the verified image's hard link until cleanup so either entry point can finish a retry.
+      const verifiedDb = path.join(pendingStagedDir, 'verified.db');
+      const verifiedKind = inspectPathKindSync(verifiedDb);
+      if (verifiedKind !== 'missing' && verifiedKind !== 'file') {
+        throw new Error('Invalid verified SQLite migration file at ' + verifiedDb);
+      }
+      if (targetMainKind === 'file') {
+        const targetStat = fs.statSync(targetMainDbPath, { bigint: true });
+        const committed = [pendingStagedDb, ...(verifiedKind === 'file' ? [verifiedDb] : [])].some((file) => {
+          const stat = fs.statSync(file, { bigint: true });
+          return targetStat.dev === stat.dev && targetStat.ino === stat.ino;
+        });
+        if (!committed) {
+          throw new Error('Retry the macOS installer to resolve the existing SQLite database. Snapshot preserved at ' + pendingStagedDb);
+        }
+      } else {
+        if (verifiedKind === 'missing') {
+          backupSqliteDatabaseSync(pendingStagedDb, verifiedDb);
+        }
+        if (SQLITE_SIDECAR_SUFFIXES.some((suffix) => pathExistsOrSymlinkSync(targetMainDbPath + suffix))) {
+          throw new Error('Orphaned target SQLite sidecar appeared during pending migration');
+        }
+        fs.linkSync(verifiedDb, targetMainDbPath);
+        result.migrated.push(SQLITE_MAIN_DB_RELATIVE_PATH);
+      }
+      try {
+        fs.rmSync(pendingMarkerPath, { force: true });
+        fs.rmSync(pendingStagedDir, { recursive: true, force: true });
+      } catch (_cleanupErr) {
+      }
+      if (targetMainKind === 'missing') {
+        return result;
+      }
+    }
+
+    if (!fs.existsSync(sourceDir)) {
+      return result;
+    }
+
+    const existingSourceDbFamily = SQLITE_DB_FAMILY_RELATIVE_PATHS.filter((relativePath) =>
+      pathExistsOrSymlinkSync(path.join(sourceDir, relativePath))
+    );
+    if (existingSourceDbFamily.length > 0) {
+      const sourceMainDbPath = path.join(sourceDir, SQLITE_MAIN_DB_RELATIVE_PATH);
+      const sourceMainKind = inspectPathKindSync(sourceMainDbPath);
+
+      if (targetMainKind === 'file') {
+        existingSourceDbFamily.forEach((relativePath) => {
+          result.skipped.push(relativePath);
+        });
+      } else if (sourceMainKind === 'missing') {
+        result.failed.push(
+          `${SQLITE_MAIN_DB_RELATIVE_PATH} (incomplete legacy SQLite family: sidecar file(s) exist without main database)`
+        );
+      } else if (sourceMainKind !== 'file') {
+        result.failed.push(
+          `${SQLITE_MAIN_DB_RELATIVE_PATH} (unsupported legacy SQLite database path: ${sourceMainKind})`
+        );
+      } else {
+        try {
+          backupSqliteDatabaseSync(sourceMainDbPath, targetMainDbPath);
+          result.migrated.push(SQLITE_MAIN_DB_RELATIVE_PATH);
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          result.failed.push(`${SQLITE_MAIN_DB_RELATIVE_PATH} (${message})`);
+        }
+      }
+    }
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    result.failed.push(`${SQLITE_MAIN_DB_RELATIVE_PATH} (${message})`);
     return result;
   }
 
   DESKTOP_UPDATE_RUNTIME_RELATIVE_FILES.forEach((relativePath) => {
+    if (SQLITE_DB_FAMILY_SET.has(relativePath)) {
+      return;
+    }
     const source = path.join(sourceDir, relativePath);
     const target = path.join(targetDir, relativePath);
 
@@ -879,12 +1806,238 @@ function buildBackendArgs({ host, port }) {
   ];
 }
 
+function rotateDesktopSessionToken() {
+  desktopSessionToken = crypto.randomBytes(32).toString('hex');
+  return desktopSessionToken;
+}
+
+function ensureDesktopSessionToken() {
+  if (typeof desktopSessionToken !== 'string' || !desktopSessionToken.trim()) {
+    return rotateDesktopSessionToken();
+  }
+  return desktopSessionToken;
+}
+
+function computeDesktopHealthProof(sessionToken, challenge) {
+  if (typeof sessionToken !== 'string' || !sessionToken.trim()) {
+    return '';
+  }
+  if (typeof challenge !== 'string' || !challenge.trim()) {
+    return '';
+  }
+  return crypto
+    .createHmac('sha256', sessionToken.trim())
+    .update(`${DESKTOP_HEALTH_PROOF_PREFIX}${challenge.trim()}`)
+    .digest('hex');
+}
+
+function verifyDesktopHealthProof(sessionToken, challenge, receivedProof) {
+  const normalizedReceived = Array.isArray(receivedProof)
+    ? String(receivedProof[0] || '').trim()
+    : typeof receivedProof === 'string'
+      ? receivedProof.trim()
+      : '';
+  if (!normalizedReceived) {
+    return false;
+  }
+  const expectedProof = computeDesktopHealthProof(sessionToken, challenge);
+  if (!expectedProof) {
+    return false;
+  }
+  const receivedBuf = Buffer.from(normalizedReceived, 'utf-8');
+  const expectedBuf = Buffer.from(expectedProof, 'utf-8');
+  if (receivedBuf.length !== expectedBuf.length) {
+    return false;
+  }
+  return crypto.timingSafeEqual(receivedBuf, expectedBuf);
+}
+
+function stripDesktopSessionCookieHeader(cookieHeader) {
+  if (typeof cookieHeader !== 'string' || !cookieHeader) {
+    return cookieHeader;
+  }
+  const filtered = cookieHeader
+    .split(';')
+    .map((part) => part.trim())
+    .filter((part) => {
+      if (!part) {
+        return false;
+      }
+      const eqIdx = part.indexOf('=');
+      const name = (eqIdx >= 0 ? part.slice(0, eqIdx) : part).trim();
+      return name !== DESKTOP_SESSION_COOKIE_NAME;
+    });
+  return filtered.join('; ');
+}
+
+function attachDesktopSessionOriginGuard(targetWindow) {
+  const sessionObj = targetWindow?.webContents?.session;
+  const webRequest = sessionObj?.webRequest;
+  if (!sessionObj || !webRequest || typeof webRequest.onBeforeSendHeaders !== 'function') {
+    return false;
+  }
+  if (guardedDesktopSessions.has(sessionObj)) {
+    return true;
+  }
+  guardedDesktopSessions.add(sessionObj);
+  webRequest.onBeforeSendHeaders((details, callback) => {
+    const headers = { ...(details?.requestHeaders || {}) };
+    let requestOrigin = '';
+    try {
+      requestOrigin = new URL(details?.url || '').origin;
+    } catch (_error) {
+      requestOrigin = '';
+    }
+    let expectedOrigin = '';
+    if (desktopBackendOrigin) {
+      try {
+        expectedOrigin = new URL(desktopBackendOrigin).origin;
+      } catch (_error) {
+        expectedOrigin = '';
+      }
+    }
+    if (!expectedOrigin || requestOrigin !== expectedOrigin) {
+      for (const headerName of Object.keys(headers)) {
+        if (headerName.toLowerCase() !== 'cookie') {
+          continue;
+        }
+        const stripped = stripDesktopSessionCookieHeader(headers[headerName]);
+        if (stripped) {
+          headers[headerName] = stripped;
+        } else {
+          delete headers[headerName];
+        }
+      }
+    }
+    callback({ requestHeaders: headers });
+  });
+  return true;
+}
+
+async function configureDesktopSessionCookie(
+  targetWindow,
+  targetUrl,
+  { token = ensureDesktopSessionToken() } = {}
+) {
+  if (!targetWindow || (typeof targetWindow.isDestroyed === 'function' && targetWindow.isDestroyed())) {
+    return false;
+  }
+  attachDesktopSessionOriginGuard(targetWindow);
+  const cookiesApi = targetWindow.webContents?.session?.cookies;
+  if (!cookiesApi || typeof cookiesApi.set !== 'function') {
+    return false;
+  }
+
+  let parsedUrl;
+  try {
+    parsedUrl = new URL(targetUrl);
+  } catch (_error) {
+    throw new Error(`Invalid backend URL for desktop session cookie: ${targetUrl}`);
+  }
+  if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+    throw new Error(`Unsupported backend protocol for desktop session cookie: ${parsedUrl.protocol}`);
+  }
+
+  const originUrl = new URL('/', parsedUrl.origin).toString();
+  await cookiesApi.set({
+    url: originUrl,
+    name: DESKTOP_SESSION_COOKIE_NAME,
+    value: token,
+    path: '/',
+    secure: parsedUrl.protocol === 'https:',
+    httpOnly: true,
+    sameSite: 'strict',
+  });
+  return true;
+}
+
+function normalizeSafeExternalUrl(candidateUrl) {
+  if (typeof candidateUrl !== 'string') {
+    return null;
+  }
+  const trimmed = candidateUrl.trim();
+  if (!trimmed) {
+    return null;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (!ALLOWED_EXTERNAL_PROTOCOLS.has(parsed.protocol) || !parsed.hostname) {
+      return null;
+    }
+    return parsed.toString();
+  } catch (_error) {
+    return null;
+  }
+}
+
+async function openSafeExternalUrl(candidateUrl) {
+  const safeUrl = normalizeSafeExternalUrl(candidateUrl);
+  if (!safeUrl) {
+    logLine(`[security] blocked unsafe external URL: ${redactDiagnosticText(String(candidateUrl || ''))}`);
+    return false;
+  }
+  try {
+    await shell.openExternal(safeUrl);
+    return true;
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    logLine(`[security] failed to open external URL: ${redactDiagnosticText(message)}`);
+    return false;
+  }
+}
+
+function isTrustedMainWindowNavigationUrl(
+  candidateUrl,
+  {
+    backendOrigin = desktopBackendOrigin,
+    loadingFilePath = path.join(__dirname, 'renderer', 'loading.html'),
+  } = {}
+) {
+  if (typeof candidateUrl !== 'string' || !candidateUrl.trim()) {
+    return false;
+  }
+
+  let parsed;
+  try {
+    parsed = new URL(candidateUrl.trim());
+  } catch (_error) {
+    return false;
+  }
+
+  if (parsed.protocol === 'file:') {
+    if (!loadingFilePath) {
+      return false;
+    }
+    try {
+      const targetFilePath = path.resolve(fileURLToPath(parsed));
+      const expectedLoadingPath = path.resolve(loadingFilePath);
+      return isWindows
+        ? targetFilePath.toLowerCase() === expectedLoadingPath.toLowerCase()
+        : targetFilePath === expectedLoadingPath;
+    } catch (_error) {
+      return false;
+    }
+  }
+
+  if ((parsed.protocol === 'http:' || parsed.protocol === 'https:') && backendOrigin) {
+    try {
+      const expectedOrigin = new URL(backendOrigin).origin;
+      return parsed.origin === expectedOrigin;
+    } catch (_error) {
+      return false;
+    }
+  }
+
+  return false;
+}
+
 function buildBackendEnvironment({
   envFile,
   dbPath,
   logDir,
   port = null,
   host = null,
+  sessionToken = undefined,
   sourceEnv = process.env,
 }) {
   const selectedPort = Number(port);
@@ -892,9 +2045,14 @@ function buildBackendEnvironment({
     normalizeBackendHost(host) || resolveBackendBindHost({ envFile, sourceEnv }),
     DESKTOP_BACKEND_DEFAULT_HOST
   );
+  const resolvedSessionToken =
+    typeof sessionToken === 'string' && sessionToken.trim()
+      ? sessionToken.trim()
+      : ensureDesktopSessionToken();
   const env = {
     ...sourceEnv,
     DSA_DESKTOP_MODE: 'true',
+    [DESKTOP_SESSION_ENV_VAR]: resolvedSessionToken,
     ENV_FILE: envFile,
     DATABASE_PATH: dbPath,
     LOG_DIR: logDir,
@@ -932,13 +2090,18 @@ function ensureDirectory(dirPath) {
 }
 
 function initLogging() {
-  const appDir = resolveAppDir();
-  logFilePath = path.join(appDir, 'logs', 'desktop.log');
-  
-  // 确保日志目录存在
-  const logDir = path.dirname(logFilePath);
-  ensureDirectory(logDir);
-  
+  try {
+    const appDir = resolveAppDir();
+    const candidateLogFile = path.join(appDir, 'logs', 'desktop.log');
+    ensureDirectory(path.dirname(candidateLogFile));
+    logFilePath = candidateLogFile;
+  } catch (error) {
+    // Keep file logging best-effort so EACCES on userData never prevents
+    // BrowserWindow from opening to render the startup diagnostics error UI.
+    logFilePath = null;
+    console.error(`[logging] failed to initialize log directory: ${error instanceof Error ? error.message : String(error)}`);
+  }
+
   logLine('Desktop app starting');
 }
 
@@ -1037,7 +2200,8 @@ function waitForHealth(
   intervalMs = 250,
   requestTimeoutMs = 1500,
   shouldAbort = null,
-  onProgress = null
+  onProgress = null,
+  { expectedSessionToken = '' } = {}
 ) {
   const start = Date.now();
   let attempts = 0;
@@ -1133,13 +2297,30 @@ function waitForHealth(
         attempts,
       });
 
-      activeRequest = http.get(url, (res) => {
+      const challenge = expectedSessionToken
+        ? crypto.randomBytes(16).toString('hex')
+        : '';
+      const onResponse = (res) => {
         if (settled) {
           return;
         }
 
         res.resume();
         if (res.statusCode === 200) {
+          if (expectedSessionToken) {
+            const proofHeader = res.headers?.[DESKTOP_HEALTH_PROOF_HEADER]
+              ?? res.headers?.['X-DSA-Desktop-Health-Proof'];
+            if (!verifyDesktopHealthProof(expectedSessionToken, challenge, proofHeader)) {
+              emitProgress({
+                type: 'probe_identity_mismatch',
+                elapsedMs: Date.now() - start,
+                attempts,
+                statusCode: res.statusCode,
+              });
+              scheduleNext();
+              return;
+            }
+          }
           const readyElapsedMs = Date.now() - start;
           emitProgress({
             type: 'ready',
@@ -1157,7 +2338,15 @@ function waitForHealth(
           statusCode: res.statusCode,
         });
         scheduleNext();
-      });
+      };
+
+      activeRequest = expectedSessionToken
+        ? http.get(
+          url,
+          { headers: { [DESKTOP_HEALTH_CHALLENGE_HEADER]: challenge } },
+          onResponse
+        )
+        : http.get(url, onResponse);
 
       activeRequest.setTimeout(requestTimeoutMs, () => {
         emitProgress({
@@ -1189,16 +2378,29 @@ function waitForHealth(
   });
 }
 
-function startBackend({ port, envFile, dbPath, logDir, host = null }) {
+function startBackend({ port, envFile, dbPath, logDir, host = null, sessionToken = undefined }) {
   const backendPath = resolveBackendPath();
   backendStartError = null;
+  isQuittingAfterBackendStop = false;
   const launchStartedAt = Date.now();
   const bindHost = normalizeBackendBindHost(
     normalizeBackendHost(host) || resolveBackendBindHost({ envFile }),
     DESKTOP_BACKEND_DEFAULT_HOST
   );
+  const launchSessionToken =
+    typeof sessionToken === 'string' && sessionToken.trim()
+      ? sessionToken.trim()
+      : rotateDesktopSessionToken();
+  desktopSessionToken = launchSessionToken;
 
-  const env = buildBackendEnvironment({ envFile, dbPath, logDir, port, host: bindHost });
+  const env = buildBackendEnvironment({
+    envFile,
+    dbPath,
+    logDir,
+    port,
+    host: bindHost,
+    sessionToken: launchSessionToken,
+  });
 
   const args = buildBackendArgs({ host: bindHost, port });
   let launchMode = '';
@@ -1269,6 +2471,7 @@ function startBackend({ port, envFile, dbPath, logDir, host = null }) {
     mode: launchMode,
     command: launchCommand,
     cwd: launchCwd,
+    sessionToken: launchSessionToken,
   };
 }
 
@@ -1446,12 +2649,15 @@ async function renderDesktopShareImage(
       },
     });
     renderWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
-    renderWindow.webContents.on('will-navigate', (event, navigationUrl) => {
+    const blockUntrustedShareNavigation = (event, navigationUrl) => {
       if (navigationUrl !== targetUrl) {
         event.preventDefault();
       }
-    });
+    };
+    renderWindow.webContents.on('will-navigate', blockUntrustedShareNavigation);
+    renderWindow.webContents.on('will-redirect', blockUntrustedShareNavigation);
 
+    await configureDesktopSessionCookie(renderWindow, targetUrl);
     await renderWindow.loadURL(targetUrl);
     const pageMetrics = await renderWindow.webContents.executeJavaScript(`({
       contentType: document.contentType,
@@ -1616,7 +2822,7 @@ async function maybePromptDesktopUpdate(state) {
   });
 
   if (result.response === 1) {
-    await shell.openExternal(sanitizeReleaseUrl(state.releaseUrl));
+    await openSafeExternalUrl(sanitizeReleaseUrl(state.releaseUrl));
   }
 }
 
@@ -1639,7 +2845,23 @@ async function installDownloadedUpdate() {
   let backupRoot = null;
   try {
     logLine('[update] stop backend and backup runtime data before install');
-    await stopBackend();
+    const stopped = await stopBackend();
+    const stillRunning = Boolean(
+      backendProcess && backendProcess.exitCode === null && !backendProcess.signalCode
+    );
+    if (!stopped || stillRunning) {
+      const stopErr = new Error('后端服务未能在超时内停止，已取消自动更新以避免在写入状态下备份数据库。');
+      setDesktopUpdateState({
+        status: UPDATE_STATUS.ERROR,
+        updateMode: UPDATE_MODE.AUTO,
+        currentVersion: resolveDesktopVersion(),
+        latestVersion: desktopUpdateState?.latestVersion || '',
+        releaseUrl: desktopUpdateState?.releaseUrl || RELEASES_PAGE_URL,
+        checkedAt: new Date().toISOString(),
+        message: `更新安装准备失败：${stopErr.message}`,
+      });
+      throw stopErr;
+    }
     backupRoot = resolveUpdateBackupRoot();
     cleanupUpdateBackupRoot();
 
@@ -2056,7 +3278,12 @@ function isWindowOnLoadingPage() {
   return !currentUrl || currentUrl.includes('loading.html');
 }
 
-async function runDesktopStartupSequence({ restoreFailed = lastStartupRestoreFailed, isRetry = false } = {}) {
+async function runDesktopStartupSequence({
+  restoreFailed = lastStartupRestoreFailed,
+  restoreResult = null,
+  macMigrationResult = null,
+  isRetry = false,
+} = {}) {
   if (startupLaunchInFlight) {
     return desktopStartupState || buildStartupState();
   }
@@ -2072,6 +3299,8 @@ async function runDesktopStartupSequence({ restoreFailed = lastStartupRestoreFai
   let currentPhase = STARTUP_STAGE.INITIALIZING;
 
   try {
+    let activeRestoreResult = restoreResult;
+    let activeMacMigrationResult = macMigrationResult;
     if (isRetry) {
       logStartup('Retrying desktop startup sequence');
       const previousStopped = await stopBackend();
@@ -2096,6 +3325,44 @@ async function runDesktopStartupSequence({ restoreFailed = lastStartupRestoreFai
       if (mainWindow && !mainWindow.isDestroyed() && !isWindowOnLoadingPage()) {
         await mainWindow.loadFile(loadingPath);
       }
+      if (isWindowsNsisInstalledApp()) {
+        activeRestoreResult = restorePackagedRuntimeStateFromBackup();
+        const retryRestoreFailed = Boolean(activeRestoreResult && activeRestoreResult.failed.length);
+        lastStartupRestoreFailed = retryRestoreFailed;
+        const retryIssueDetails = activeRestoreResult ? activeRestoreResult.failed.join('；') : '';
+        setDesktopUpdateState({
+          status: retryRestoreFailed ? UPDATE_STATUS.ERROR : UPDATE_STATUS.IDLE,
+          currentVersion: resolveDesktopVersion(),
+          updateMode: retryRestoreFailed ? UPDATE_MODE.MANUAL : UPDATE_MODE.AUTO,
+          message: retryRestoreFailed
+            ? `上次更新安装未完成或恢复运行时文件失败，已保留备份目录 ${activeRestoreResult.backupRoot}，请确认后手动恢复并重启应用。明细：${retryIssueDetails}`
+            : '',
+        });
+      }
+      activeMacMigrationResult = migrateMacPackagedRuntimeState();
+      if (activeMacMigrationResult.migrated.length) {
+        logLine(`[migration] migrated macOS runtime files on retry: ${activeMacMigrationResult.migrated.join(', ')}`);
+      }
+      if (activeMacMigrationResult.failed.length) {
+        logLine(`[migration] failed to migrate macOS runtime files on retry: ${activeMacMigrationResult.failed.join(', ')}`);
+      }
+    }
+
+    const dbBlockingError =
+      getWindowsDbRestoreFailureMessage(activeRestoreResult) ||
+      getMacDbMigrationFailureMessage(activeMacMigrationResult);
+    if (dbBlockingError) {
+      logStartup(`Blocking backend startup: ${dbBlockingError}`);
+      setDesktopStartupState({
+        stage: STARTUP_STAGE.ERROR,
+        failedStage: STARTUP_STAGE.INITIALIZING,
+        error: dbBlockingError,
+        elapsedMs: Date.now() - startupStartedAt,
+      });
+      if (mainWindow && !mainWindow.isDestroyed() && !isWindowOnLoadingPage()) {
+        await mainWindow.loadFile(loadingPath);
+      }
+      return desktopStartupState;
     }
 
     setDesktopStartupState({
@@ -2118,9 +3385,10 @@ async function runDesktopStartupSequence({ restoreFailed = lastStartupRestoreFai
     logStartup(`Backend bind host=${backendBindHost}; desktop connect host=${backendConnectHost}`);
 
     const portFindStartedAt = Date.now();
+    desktopBackendOrigin = '';
+    desktopSessionToken = '';
     const port = await findAvailablePort(8000, 8100, backendBindHost);
     logStartup(`Using port ${port} (selected in ${Date.now() - portFindStartedAt}ms)`);
-    desktopBackendOrigin = new URL(buildBackendUrl(backendConnectHost, port)).origin;
     logStartup(`App directory=${appDir}`);
 
     const dbPath = path.join(appDir, 'data', 'stock_analysis.db');
@@ -2137,13 +3405,17 @@ async function runDesktopStartupSequence({ restoreFailed = lastStartupRestoreFai
       logFilePath: logFilePath || path.join(logDir, 'desktop.log'),
     });
 
+    let launchSessionToken = '';
     try {
       const launchInfo = startBackend({ port, envFile: envPath, dbPath, logDir, host: backendBindHost });
+      launchSessionToken = launchInfo.sessionToken;
       logStartup(`Backend launch mode=${launchInfo.mode}`);
       logStartup(`Backend launch command=${launchInfo.command}`);
       logStartup(`Backend launch cwd=${launchInfo.cwd}`);
       logStartup('Waiting for backend health check');
     } catch (error) {
+      desktopBackendOrigin = '';
+      desktopSessionToken = '';
       logStartup(`Backend launch failed: ${String(error)}`);
       setDesktopStartupState({
         stage: STARTUP_STAGE.ERROR,
@@ -2204,6 +3476,8 @@ async function runDesktopStartupSequence({ restoreFailed = lastStartupRestoreFai
       let detail = '';
       if (event.type === 'probe_status') {
         detail = `status=${event.statusCode}`;
+      } else if (event.type === 'probe_identity_mismatch') {
+        detail = 'identity=mismatch';
       } else if (event.type === 'probe_timeout') {
         detail = `probeTimeout=${event.requestTimeoutMs}ms`;
       } else if (event.type === 'probe_error') {
@@ -2240,7 +3514,8 @@ async function runDesktopStartupSequence({ restoreFailed = lastStartupRestoreFai
         }
         return null;
       },
-      onHealthProgress
+      onHealthProgress,
+      { expectedSessionToken: launchSessionToken }
     );
     logStartup(`Backend ready in ${healthInfo.elapsedMs}ms (${healthInfo.attempts} probes)`);
 
@@ -2255,6 +3530,8 @@ async function runDesktopStartupSequence({ restoreFailed = lastStartupRestoreFai
 
     const mainPageStartedAt = Date.now();
     const mainPageUrl = buildMainPageUrl(port, Date.now(), backendConnectHost);
+    desktopBackendOrigin = new URL(mainPageUrl).origin;
+    await configureDesktopSessionCookie(mainWindow, mainPageUrl, { token: launchSessionToken });
     await mainWindow.loadURL(mainPageUrl);
     logStartup(`Main page loadURL resolved in ${Date.now() - mainPageStartedAt}ms url=${mainPageUrl}`);
     logStartup(`Main UI loaded in ${Date.now() - startupStartedAt}ms`);
@@ -2270,6 +3547,8 @@ async function runDesktopStartupSequence({ restoreFailed = lastStartupRestoreFai
     }
     return desktopStartupState;
   } catch (error) {
+    desktopBackendOrigin = '';
+    desktopSessionToken = '';
     logStartup(`Startup failed while waiting for health: ${String(error)}`);
     setDesktopStartupState({
       stage: STARTUP_STAGE.ERROR,
@@ -2300,8 +3579,7 @@ ipcMain.handle('desktop:get-update-state', () => desktopUpdateState);
 ipcMain.handle('desktop:check-for-updates', () => performDesktopUpdateCheck({ manual: true }));
 ipcMain.handle('desktop:install-downloaded-update', () => installDownloadedUpdate());
 ipcMain.handle('desktop:open-release-page', async (_event, releaseUrl) => {
-  await shell.openExternal(sanitizeReleaseUrl(releaseUrl));
-  return true;
+  return openSafeExternalUrl(sanitizeReleaseUrl(releaseUrl));
 });
 ipcMain.handle('desktop:render-share-image', async (event, recordId) => {
   if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents) {
@@ -2331,8 +3609,33 @@ ipcMain.handle('desktop:copy-startup-diagnostics', (event) => {
 
 async function createWindow() {
   desktopBackendOrigin = '';
-  const restoreResult = isWindowsNsisInstalledApp() ? restorePackagedRuntimeStateFromBackup() : null;
-  const macMigrationResult = migrateMacPackagedRuntimeState();
+  let restoreResult = null;
+  if (isWindowsNsisInstalledApp()) {
+    try {
+      restoreResult = restorePackagedRuntimeStateFromBackup();
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      restoreResult = {
+        backupRoot: resolveUpdateBackupRoot(),
+        restored: [],
+        failed: [`${SQLITE_MAIN_DB_RELATIVE_PATH} (${message})`],
+        skipped: [],
+      };
+    }
+  }
+  let macMigrationResult = {
+    sourceDir: null,
+    targetDir: null,
+    migrated: [],
+    skipped: [],
+    failed: [],
+  };
+  try {
+    macMigrationResult = migrateMacPackagedRuntimeState();
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    macMigrationResult.failed.push(`${SQLITE_MAIN_DB_RELATIVE_PATH} (${message})`);
+  }
   initLogging();
   if (macMigrationResult.migrated.length) {
     logLine(`[migration] migrated macOS runtime files from ${macMigrationResult.sourceDir} to ${macMigrationResult.targetDir}: ${macMigrationResult.migrated.join(', ')}`);
@@ -2414,11 +3717,86 @@ async function createWindow() {
   );
 
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
-    shell.openExternal(url);
+    void openSafeExternalUrl(url);
     return { action: 'deny' };
   });
 
-  await runDesktopStartupSequence({ restoreFailed, isRetry: false });
+  attachDesktopSessionOriginGuard(mainWindow);
+
+  const guardMainWindowNavigation = (event, navigationUrl) => {
+    if (
+      isTrustedMainWindowNavigationUrl(navigationUrl, {
+        backendOrigin: desktopBackendOrigin,
+        loadingFilePath: loadingPath,
+      })
+    ) {
+      return;
+    }
+    event.preventDefault();
+    if (normalizeSafeExternalUrl(navigationUrl)) {
+      void openSafeExternalUrl(navigationUrl);
+    } else {
+      logLine(
+        `[security] blocked untrusted mainWindow navigation: ${redactDiagnosticText(String(navigationUrl || ''))}`
+      );
+    }
+  };
+  mainWindow.webContents.on('will-navigate', guardMainWindowNavigation);
+  mainWindow.webContents.on('will-redirect', guardMainWindowNavigation);
+
+  await runDesktopStartupSequence({
+    restoreFailed,
+    restoreResult,
+    macMigrationResult,
+    isRetry: false,
+  });
+}
+
+function hasRunningBackendProcess() {
+  return Boolean(
+    backendProcess && backendProcess.exitCode === null && !backendProcess.signalCode
+  );
+}
+
+async function handleAppBeforeQuit(
+  event,
+  {
+    timeoutMs = DESKTOP_QUIT_STOP_TIMEOUT_MS,
+    sigkillAfterMs = DESKTOP_QUIT_SIGKILL_AFTER_MS,
+  } = {}
+) {
+  if (isQuittingAfterBackendStop) {
+    return true;
+  }
+  if (!hasRunningBackendProcess()) {
+    if (backendProcess) {
+      clearBackendProcessIfCurrent(backendProcess);
+    }
+    return true;
+  }
+
+  if (event && typeof event.preventDefault === 'function') {
+    event.preventDefault();
+  }
+  if (quitBackendStopInFlight) {
+    return false;
+  }
+
+  quitBackendStopInFlight = true;
+  try {
+    const stopped = await stopBackend({ timeoutMs, sigkillAfterMs });
+    if (!stopped) {
+      logLine(`[shutdown] backend process did not exit within ${timeoutMs}ms; continuing app quit`);
+    }
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    logLine(`[shutdown] stopBackend failed during before-quit: ${redactDiagnosticText(message)}`);
+  } finally {
+    quitBackendStopInFlight = false;
+    isQuittingAfterBackendStop = true;
+    app.quit();
+  }
+  return false;
 }
 
 app.whenReady().then(createWindow);
@@ -2430,18 +3808,26 @@ app.on('activate', () => {
 });
 
 app.on('window-all-closed', () => {
-  void stopBackend();
   if (process.platform !== 'darwin') {
     app.quit();
+    return;
   }
+  void stopBackend();
 });
 
-app.on('before-quit', () => {
-  void stopBackend();
+app.on('before-quit', (event) => {
+  void handleAppBeforeQuit(event);
 });
 
 module.exports = {
+  ALLOWED_EXTERNAL_PROTOCOLS,
   DEFAULT_REQUEST_TIMEOUT_MS,
+  DESKTOP_QUIT_SIGKILL_AFTER_MS,
+  DESKTOP_QUIT_STOP_TIMEOUT_MS,
+  DESKTOP_HEALTH_CHALLENGE_HEADER,
+  DESKTOP_HEALTH_PROOF_HEADER,
+  DESKTOP_SESSION_COOKIE_NAME,
+  DESKTOP_SESSION_ENV_VAR,
   GITHUB_OWNER,
   GITHUB_REPO,
   LATEST_RELEASE_API_URL,
@@ -2454,9 +3840,13 @@ module.exports = {
   buildStartupState,
   buildUpdateState,
   backupPackagedRuntimeState,
+  backupSqliteDatabaseSync,
+  attachDesktopSessionOriginGuard,
   buildBackendArgs,
   checkForDesktopUpdates,
   compareVersions,
+  computeDesktopHealthProof,
+  configureDesktopSessionCookie,
   copyDesktopStartupDiagnostics,
   evaluateReleaseUpdate,
   buildBackendUrl,
@@ -2467,9 +3857,13 @@ module.exports = {
   findAvailablePort,
   buildMainPageUrl,
   buildDesktopShareImageUrl,
+  handleAppBeforeQuit,
+  isTrustedMainWindowNavigationUrl,
   migrateMacPackagedRuntimeState,
+  normalizeSafeExternalUrl,
   normalizeVersionString,
   openDesktopLogsDir,
+  openSafeExternalUrl,
   parseSemver,
   readEnvFileValue,
   redactDiagnosticText,
@@ -2479,13 +3873,24 @@ module.exports = {
   renderDesktopShareImage,
   restorePackagedRuntimeStateFromBackup,
   retryDesktopStartup,
+  rotateDesktopSessionToken,
   sanitizeReleaseUrl,
   startBackend,
   stopBackend,
+  stripDesktopSessionCookieHeader,
+  verifyDesktopHealthProof,
+  waitForHealth,
+  __getDesktopSessionTokenForTest() {
+    return ensureDesktopSessionToken();
+  },
   __getBackendProcessForTest() {
     return backendProcess;
   },
-  __setBackendProcessForTest,
+  __setBackendProcessForTest(processRef = null) {
+    isQuittingAfterBackendStop = false;
+    quitBackendStopInFlight = false;
+    return __setBackendProcessForTest(processRef);
+  },
   __setMainWindowForTest(mainWindowRef = null) {
     mainWindow = mainWindowRef;
   },
