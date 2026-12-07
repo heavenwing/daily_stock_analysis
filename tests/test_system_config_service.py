@@ -66,13 +66,15 @@ class SystemConfigServiceTestCase(unittest.TestCase):
         self._rewrite_env("STOCK_LIST=600519", f"DATABASE_URL={dsn}")
         settings = self.service.get_config()
         self.assertNotIn(dsn, json.dumps(settings))
-        with self.assertRaises(ConfigValidationError) as error:
-            self.service.update(
-                config_version=self.manager.get_config_version(),
-                items=[{"key": "DATABASE_URL", "value": ""}],
-            )
-        self.assertEqual(error.exception.issues[0]["code"], "deployment_only")
-        self.assertEqual(self.manager.read_config_map()["DATABASE_URL"], dsn)
+        for candidate_key in ("DATABASE_URL", "database_url"):
+            with self.assertRaises(ConfigValidationError) as error:
+                self.service.update(
+                    config_version=self.manager.get_config_version(),
+                    items=[{"key": candidate_key, "value": ""}],
+                )
+            self.assertEqual(error.exception.issues[0]["code"], "deployment_only")
+            self.assertEqual(error.exception.issues[0]["key"], "DATABASE_URL")
+            self.assertEqual(self.manager.read_config_map()["DATABASE_URL"], dsn)
 
     # The regular primary model resolves cleanly; only AGENT_LITELLM_MODEL sits
     # on a Hermes-only route. Fixtures built from this therefore fail for exactly

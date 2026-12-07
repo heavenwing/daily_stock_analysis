@@ -184,3 +184,109 @@ def test_backtest_json_filter_and_skill_sample_dedup(postgres_config):
     }
     assert samples.insert_missing([sample]) == 1
     assert samples.insert_missing([sample]) == 0
+
+
+def test_legacy_cash_ledger_source_uid_migration_and_daily_history_snapshot(tmp_path, monkeypatch):
+    from src.services.portfolio_service import PortfolioConflictError, PortfolioService
+
+    dsn = os.getenv("TEST_POSTGRESQL_URL")
+    if not dsn:
+        pytest.skip("Set TEST_POSTGRESQL_URL to run PostgreSQL integration tests")
+    url = parse_postgresql_url(dsn)
+    schema = f"dsa_legacy_{uuid4().hex}"
+    engine = create_engine(url)
+    try:
+        with engine.begin() as connection:
+            connection.exec_driver_sql(f"CREATE SCHEMA {schema}")
+            connection.exec_driver_sql(
+                f"""
+                CREATE TABLE {schema}.portfolio_accounts (
+                    id SERIAL PRIMARY KEY,
+                    name VARCHAR(64) NOT NULL,
+                    broker VARCHAR(64),
+                    market VARCHAR(8) NOT NULL DEFAULT 'cn',
+                    base_currency VARCHAR(8) NOT NULL DEFAULT 'CNY',
+                    owner_id VARCHAR(64),
+                    is_active BOOLEAN NOT NULL DEFAULT TRUE,
+                    created_at TIMESTAMP,
+                    updated_at TIMESTAMP
+                );
+                CREATE TABLE {schema}.portfolio_cash_ledger (
+                    id SERIAL PRIMARY KEY,
+                    account_id INTEGER NOT NULL REFERENCES {schema}.portfolio_accounts(id),
+                    event_date DATE NOT NULL,
+                    direction VARCHAR(8) NOT NULL,
+                    amount DOUBLE PRECISION NOT NULL,
+                    currency VARCHAR(8) NOT NULL DEFAULT 'CNY',
+                    note VARCHAR(255),
+                    created_at TIMESTAMP
+                );
+                """
+            )
+        try:
+            test_url = url.update_query_dict({"options": f"-csearch_path={schema}"})
+            monkeypatch.setenv("ENV_FILE", str(tmp_path / ".env"))
+            monkeypatch.setenv("DATABASE_PATH", str(tmp_path / "stock_analysis.db"))
+            monkeypatch.setenv("DATABASE_URL", test_url.render_as_string(hide_password=False))
+            Config.reset_instance()
+            DatabaseManager.reset_instance()
+
+            service = PortfolioService()
+            account = service.create_account(name="IBKR", broker="IBKR", market="us", base_currency="USD")
+            service.record_cash_ledger(
+                account_id=account["id"],
+                event_date=date(2026, 11, 25),
+                direction="in",
+                amount=1000.0,
+                currency="USD",
+                source_uid="ibkr-dep-1",
+            )
+            with pytest.raises(PortfolioConflictError):
+                service.record_cash_ledger(
+                    account_id=account["id"],
+                    event_date=date(2026, 11, 25),
+                    direction="in",
+                    amount=1000.0,
+                    currency="USD",
+                    source_uid="ibkr-dep-1",
+                )
+            # Multiple manual cash rows with NULL source_uid remain allowed.
+            service.record_cash_ledger(
+                account_id=account["id"],
+                event_date=date(2026, 11, 26),
+                direction="in",
+                amount=200.0,
+                currency="USD",
+            )
+            service.record_cash_ledger(
+                account_id=account["id"],
+                event_date=date(2026, 11, 27),
+                direction="in",
+                amount=300.0,
+                currency="USD",
+            )
+
+            db = get_db()
+            with db.session_scope() as session:
+                session.add(
+                    AnalysisHistory(
+                        code="600519",
+                        query_id="pg-daily-snap",
+                        created_at=datetime(2026, 11, 25, 10, 0),
+                    )
+                )
+            rows, latest = db.get_daily_history_snapshot(
+                datetime(2026, 11, 25, 0, 0),
+                datetime(2026, 11, 26, 0, 0),
+            )
+            assert len(rows) == 1
+            assert rows[0][0].query_id == "pg-daily-snap"
+            assert rows[0][1] == 1
+            assert "600519" in latest
+        finally:
+            DatabaseManager.reset_instance()
+            Config.reset_instance()
+            with engine.begin() as connection:
+                connection.exec_driver_sql(f"DROP SCHEMA {schema} CASCADE")
+    finally:
+        engine.dispose()

@@ -1658,7 +1658,7 @@ DATABASE_URL=postgresql+psycopg://user:password@host:5432/dsa?sslmode=verify-ful
 
 切换不会复制或删除既有数据。回退时清除 `DATABASE_URL` 并重启，即可重新使用原 SQLite 文件；期间写入 PostgreSQL 的记录留在 PostgreSQL。首次上线建议保留一个应用实例，避免把数据库切换和跨实例部署一并验证。
 
-**从 `local-publish` 升级到 `publish/local2`**：两者使用相同的 PostgreSQL 表结构，无需数据迁移。升级前先创建可恢复的备份（如 Azure PostgreSQL 备份或 `pg_dump -Fc`），保留原 `DATABASE_URL` 和目标 schema（包括 `search_path`），部署应用代码而不重新创建数据库。先启动一个实例，确认历史记录和持仓可读写，再恢复正常流量。若需要回滚，部署旧版应用并继续使用同一 PostgreSQL 连接；不要通过清除 `DATABASE_URL` 回滚，否则应用会切到 SQLite。
+**从 `local-publish` 升级到 `publish/local2`**：应用启动时会在既有 `portfolio_cash_ledger` 表上自动补齐可空的 `source_uid` 列与部分唯一索引 `ix_portfolio_cash_source_uid`（幂等增量变更，无需手工迁移既有数据）。升级前先创建可恢复的备份（如 Azure PostgreSQL 备份或 `pg_dump -Fc`），保留原 `DATABASE_URL` 和目标 schema（包括 `search_path`），部署应用代码而不重新创建数据库。先启动一个实例，确认历史记录和持仓可读写，再恢复正常流量。由于新增列可空，若需要回滚，可直接部署旧版应用并继续使用同一 PostgreSQL 连接；不要通过清除 `DATABASE_URL` 回滚，否则应用会切到 SQLite。
 
 运行真实数据库集成测试：用 Docker 的 `postgres:16-alpine` 启动本机专用测试数据库，设置 `TEST_POSTGRESQL_URL`（账号需有 `CREATE SCHEMA` 权限），再运行 `python -m pytest tests/test_postgresql.py`。测试只在随机命名的 schema 中读写，并在结束后删除该 schema。未配置测试连接串时跳过这些用例。
 

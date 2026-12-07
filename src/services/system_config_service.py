@@ -3291,14 +3291,6 @@ class SystemConfigService:
         for item in items:
             raw_key = str(item.get("key") or "")
             value = item["value"]
-            if raw_key == "DATABASE_URL":
-                issues.append({
-                    "key": raw_key.strip() or raw_key,
-                    "code": "deployment_only",
-                    "message": "Set DATABASE_URL in the deployment environment or .env, then restart the application.",
-                    "severity": "error",
-                })
-                continue
             if not VALID_ENV_KEY_RE.fullmatch(raw_key):
                 issues.append(
                     {
@@ -3315,6 +3307,14 @@ class SystemConfigService:
                 )
                 continue
             key = raw_key.upper()
+            if key == "DATABASE_URL":
+                issues.append({
+                    "key": key,
+                    "code": "deployment_only",
+                    "message": "Set DATABASE_URL in the deployment environment or .env, then restart the application.",
+                    "severity": "error",
+                })
+                continue
             if key in RESERVED_RUNTIME_ENV_KEYS:
                 if key not in seen_reserved_keys:
                     seen_reserved_keys.add(key)

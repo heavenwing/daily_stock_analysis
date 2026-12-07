@@ -1318,8 +1318,14 @@ def setup_env(override: bool = False):
     preexisting_compose_sensitive_keys = {
         key for key in compose_sensitive_keys if key in os.environ
     }
+    database_url = os.environ.get("DATABASE_URL", "")
     if load_dotenv is not _dotenv_load_dotenv:
         load_dotenv(dotenv_path=env_path, override=override)
+        if override:
+            # Live config reloads must not change the process's database binding.
+            os.environ["DATABASE_URL"] = database_url
+        else:
+            os.environ.setdefault("DATABASE_URL", "")
         try:
             raw_env_values = dotenv_values(env_path, interpolate=False)
         except Exception as exc:  # pragma: no cover - defensive branch
@@ -1330,6 +1336,8 @@ def setup_env(override: bool = False):
             raw_env_values = dotenv_values(env_path, interpolate=False) if env_path.exists() else {}
         except Exception as exc:  # pragma: no cover - defensive branch
             logger.warning("Failed to read raw .env values from %s: %s", env_path, exc)
+            if not override:
+                os.environ.setdefault("DATABASE_URL", "")
             return
         resolved_env_values = resolve_dotenv_variables(
             raw_env_values,
@@ -1343,6 +1351,11 @@ def setup_env(override: bool = False):
             if env_key in os.environ and not override:
                 continue
             os.environ[env_key] = env_value
+        if override:
+            # Live config reloads must not change the process's database binding.
+            os.environ["DATABASE_URL"] = database_url
+        else:
+            os.environ.setdefault("DATABASE_URL", "")
 
     key = "CUSTOM_WEBHOOK_BODY_TEMPLATE"
     if key in raw_env_values and (

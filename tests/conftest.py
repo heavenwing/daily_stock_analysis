@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import os
 import time
 import threading
 from collections.abc import Awaitable, Callable
@@ -20,6 +21,10 @@ import starlette.testclient
 from anyio._backends import _asyncio
 
 T = TypeVar("T")
+
+# Isolate offline tests from any DATABASE_URL in a developer's local .env;
+# PostgreSQL integration tests explicitly opt in via TEST_POSTGRESQL_URL.
+os.environ.setdefault("DATABASE_URL", "")
 
 _original_call_soon_threadsafe = asyncio.BaseEventLoop.call_soon_threadsafe
 

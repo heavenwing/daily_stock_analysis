@@ -6,7 +6,7 @@ import { decisionSignalsApi } from '../api/decisionSignals';
 import { portfolioApi } from '../api/portfolio';
 import type { ParsedApiError } from '../api/error';
 import { getParsedApiError } from '../api/error';
-import { ApiErrorAlert, Card, Badge, ConfirmDialog, EmptyState, InlineAlert, StatusDot } from '../components/common';
+import { ApiErrorAlert, Card, Badge, ConfirmDialog, EmptyState, InlineAlert, StatusDot, Tooltip as UiTooltip } from '../components/common';
 import { PortfolioSignalSummary } from '../components/decision-signals/DecisionSignalDisplay';
 import { useUiLanguage } from '../contexts/UiLanguageContext';
 import { useStockIndex } from '../hooks/useStockIndex';
@@ -2201,16 +2201,17 @@ const PortfolioPage: React.FC = () => {
                     <tr key={rowKey} className="border-b border-white/5">
                       <td className="py-2 pr-2 text-secondary">{row.accountName}</td>
                       <td className="py-2 pr-2">
-                        <button
-                          type="button"
-                          className="cursor-pointer rounded text-left text-primary underline decoration-dotted underline-offset-2 hover:decoration-solid focus-visible:ring-2 focus-visible:ring-primary/40"
-                          title={language === 'en' ? 'Filter event records by stock code' : '按股票代码筛选事件记录'}
-                          aria-controls="portfolio-event-records"
-                          onClick={() => filterEventsByPosition(row.symbol)}
-                        >
-                          {stockName && <span className="block font-medium">{stockName}</span>}
-                          <span className={`block font-mono ${stockName ? 'text-xs' : ''}`}>{row.symbol}</span>
-                        </button>
+                        <UiTooltip content={language === 'en' ? 'Filter event records by stock code' : '按股票代码筛选事件记录'}>
+                          <button
+                            type="button"
+                            className="cursor-pointer rounded text-left text-primary underline decoration-dotted underline-offset-2 hover:decoration-solid focus-visible:ring-2 focus-visible:ring-primary/40"
+                            aria-controls="portfolio-event-records"
+                            onClick={() => filterEventsByPosition(row.symbol)}
+                          >
+                            {stockName && <span className="block font-medium">{stockName}</span>}
+                            <span className={`block font-mono ${stockName ? 'text-xs' : ''}`}>{row.symbol}</span>
+                          </button>
+                        </UiTooltip>
                       </td>
                       <td className="py-2 pr-2 text-right">{row.quantity.toFixed(2)}</td>
                       <td className="py-2 pr-2 text-right">{row.avgCost.toFixed(4)}</td>

@@ -74,9 +74,6 @@ T = TypeVar("T")
 CURRENT_SCHEMA_VERSION = "2026-06-05-create-all-baseline"
 CHAT_STATE_SCHEMA_VERSION = "2026-10-06-chat-active-stock"
 INTELLIGENCE_ITEM_NULL_SCOPE_VALUE = "__dsa_null_scope__"
-# 按日历史快照：代表报告在聚合与点查之间被并发删除时，对该 raw code 重新聚合的
-# 最大次数（OR-COR-afa444c6）
-_DAILY_SNAPSHOT_REREAD_ATTEMPTS = 3
 # Fixed per-database lock shared by processes that write through the storage layer.
 _POSTGRESQL_WRITE_LOCK = 0x445341
 
@@ -626,6 +623,7 @@ class PortfolioCashLedger(Base):
             'source_uid',
             unique=True,
             sqlite_where=text('source_uid IS NOT NULL'),
+            postgresql_where=text('source_uid IS NOT NULL'),
         ),
     )
 
@@ -1837,7 +1835,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
         ``(account_id, source_uid)`` makes the dedup atomic, so concurrent syncs
         cannot double-record the same deposit.
         """
-        if not self._is_sqlite_engine:
+        if not (self._is_sqlite_engine or self.is_postgresql):
             return
         try:
             existing = {
@@ -1854,15 +1852,23 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             )
             raise
         if "source_uid" not in existing:
-            try:
+            if self.is_postgresql:
                 with self._engine.begin() as connection:
+                    self._lock_postgresql_writes(connection)
                     connection.exec_driver_sql(
                         f"ALTER TABLE {PortfolioCashLedger.__tablename__} "
-                        "ADD COLUMN source_uid VARCHAR(128)"
+                        "ADD COLUMN IF NOT EXISTS source_uid VARCHAR(128)"
                     )
-            except OperationalError as exc:
-                if not self._is_sqlite_duplicate_column_error(exc, "source_uid"):
-                    raise
+            else:
+                try:
+                    with self._engine.begin() as connection:
+                        connection.exec_driver_sql(
+                            f"ALTER TABLE {PortfolioCashLedger.__tablename__} "
+                            "ADD COLUMN source_uid VARCHAR(128)"
+                        )
+                except OperationalError as exc:
+                    if not self._is_sqlite_duplicate_column_error(exc, "source_uid"):
+                        raise
 
         # Replace the plain index with a partial UNIQUE index, so a concurrent
         # insert cannot pass the pre-insert existence check. Skip all DDL when
@@ -1887,6 +1893,8 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             return
 
         with self._engine.begin() as connection:
+            if self.is_postgresql:
+                self._lock_postgresql_writes(connection)
             connection.exec_driver_sql(
                 "DROP INDEX IF EXISTS ix_portfolio_cash_source_uid"
             )
